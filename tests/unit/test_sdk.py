@@ -103,7 +103,6 @@ def _make_plumbing_handler(
                             "revision": 2,
                         }
                     ],
-                    "threshold_applied": 0.85,
                 },
             )
         if op == "delete":
@@ -156,7 +155,6 @@ def _make_plumbing_handler(
                         "answer_digest": "d2",
                     },
                     "answer_changed": True,
-                    "threshold": 0.85,
                 },
             )
         if op == "entries":
@@ -245,6 +243,7 @@ def test_should_support_all_nine_plumbing_endpoints_sync() -> None:
         )
         assert get_res.candidates[0].answer == "A"
         assert get_res.candidates[0].revision == 2
+        assert not hasattr(get_res, "threshold_applied")
 
         assert client.delete(CACHE_ID, bundle_id="b1", bundle_version="v1", question="Q?") is True
         assert client.delete_bundle(CACHE_ID, bundle_id="b1") is True
@@ -253,6 +252,7 @@ def test_should_support_all_nine_plumbing_endpoints_sync() -> None:
             CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
         )
         assert diff_res.answer_changed is True
+        assert not hasattr(diff_res, "threshold")
         assert diff_res.to_side.candidate is not None
         assert diff_res.to_side.candidate.matched_by == "meaning"
 
@@ -289,6 +289,13 @@ def test_should_support_all_nine_plumbing_endpoints_sync() -> None:
         ("POST", f"/v1/caches/{CACHE_ID}/bundles"),
         ("POST", f"/v1/caches/{CACHE_ID}/versions"),
     ]
+    get_and_diff_bodies = [
+        body for _, path, body in captured if path.endswith("/get") or path.endswith("/diff")
+    ]
+    assert len(get_and_diff_bodies) == 2
+    for body in get_and_diff_bodies:
+        assert body is not None
+        assert "threshold" not in body
 
 
 async def test_should_support_all_nine_plumbing_endpoints_async() -> None:
@@ -309,19 +316,27 @@ async def test_should_support_all_nine_plumbing_endpoints_async() -> None:
         assert set_res.stored is True
         get_res = await client.get(CACHE_ID, bundle_id="b1", question="Q?")
         assert get_res.candidates[0].answer == "A"
+        assert not hasattr(get_res, "threshold_applied")
         assert await client.delete(CACHE_ID, bundle_id="b1", question="Q?") is True
         assert await client.delete_bundle(CACHE_ID, bundle_id="b1") is True
-        assert (
-            await client.diff(
-                CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
-            )
-        ).answer_changed is True
+        diff_res = await client.diff(
+            CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
+        )
+        assert diff_res.answer_changed is True
+        assert not hasattr(diff_res, "threshold")
         assert len((await client.list_entries(CACHE_ID, include_answers=True)).items) == 1
         assert len((await client.list_bundles(CACHE_ID)).items) == 1
         assert len((await client.bundle_versions(CACHE_ID, bundle_id="b1")).items) == 1
 
     assert len(captured) == 9
     assert captured[0] == ("GET", "/v1/regions", None)
+    get_and_diff_bodies = [
+        body for _, path, body in captured if path.endswith("/get") or path.endswith("/diff")
+    ]
+    assert len(get_and_diff_bodies) == 2
+    for body in get_and_diff_bodies:
+        assert body is not None
+        assert "threshold" not in body
 
 
 def test_should_validate_set_options_client_side_without_network_calls() -> None:
@@ -478,7 +493,6 @@ def test_should_retry_transient_errors_and_block_redirects_and_conditional_set()
                     "cache_id": CACHE_ID,
                     "encrypted": False,
                     "candidates": [],
-                    "threshold_applied": 0.85,
                     "reason": "no_entries",
                 },
             )
@@ -689,7 +703,6 @@ async def test_should_handle_get_or_set_matrix_async_and_sync() -> None:
                     "cache_id": CACHE_ID,
                     "encrypted": False,
                     "candidates": [],
-                    "threshold_applied": 0.85,
                     "reason": "no_match",
                 },
             )
@@ -708,7 +721,6 @@ async def test_should_handle_get_or_set_matrix_async_and_sync() -> None:
                         "revision": 7,
                     }
                 ],
-                "threshold_applied": 0.85,
             },
         )
 
@@ -1112,7 +1124,6 @@ async def test_should_handle_async_retries_421_wrong_region_and_no_redirects() -
                 "cache_id": CACHE_ID,
                 "encrypted": False,
                 "candidates": [],
-                "threshold_applied": 0.85,
                 "reason": "no_entries",
             },
         )
@@ -1186,7 +1197,6 @@ def test_should_bind_omitted_bundle_version_to_default_and_handle_corrupt_respon
                                 "matched_by": "exact_text",
                             }
                         ],
-                        "threshold_applied": 0.85,
                     },
                 )
             return httpx2.Response(
@@ -1204,7 +1214,6 @@ def test_should_bind_omitted_bundle_version_to_default_and_handle_corrupt_respon
                             "revision": 1,
                         }
                     ],
-                    "threshold_applied": 0.85,
                 },
             )
         return httpx2.Response(404)

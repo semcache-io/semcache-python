@@ -283,7 +283,6 @@ def build_get_payload(
     bundle_version: str | None,
     question: str,
     k: int | None,
-    threshold: float | None,
     consistent: bool,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -294,8 +293,6 @@ def build_get_payload(
         payload["bundle_version"] = bundle_version
     if k is not None:
         payload["k"] = k
-    if threshold is not None:
-        payload["threshold"] = threshold
     if consistent:
         payload["consistent"] = True
     return payload
@@ -468,7 +465,6 @@ def decode_get_response(
         cache_id=str(data["cache_id"]),
         encrypted=encrypted,
         candidates=tuple(candidates),
-        threshold_applied=float(data["threshold_applied"]),
         reason=cast(NoCandidatesReason, str(reason_raw)) if reason_raw is not None else None,
     )
 
@@ -554,7 +550,6 @@ def decode_diff_response(
         from_side=from_side,
         to_side=to_side,
         answer_changed=answer_changed,
-        threshold=float(data["threshold"]),
     )
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "semcache-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official Python SDK for Semcache semantic caching with optional client-side AES-256-GCM encryption."
 readme = "README.md"
 license = "MIT"

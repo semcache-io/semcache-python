@@ -60,7 +60,6 @@ def _encrypted_mock_handler(
                         "cache_id": CACHE_ID,
                         "encrypted": True,
                         "candidates": [],
-                        "threshold_applied": 0.85,
                         "reason": "no_entries",
                     },
                 )
@@ -79,7 +78,6 @@ def _encrypted_mock_handler(
                             "revision": 1,
                         }
                     ],
-                    "threshold_applied": 0.85,
                 },
             )
 
@@ -137,7 +135,6 @@ def _encrypted_mock_handler(
                         },
                     },
                     "answer_changed": None,
-                    "threshold": body.get("threshold", 0.85),
                 },
             )
 
@@ -385,6 +382,10 @@ def test_should_support_sync_cache_and_bundle_handles_with_keyring_and_default_t
         batch_res = cache.delete_bundles(["batch-1", "batch-2"], concurrency=2)
         assert batch_res == {"batch-1": True, "batch-2": True}
 
+        get_and_diff_bodies = [b for op, b in recorded if op in ("get", "diff")]
+        assert len(get_and_diff_bodies) >= 4
+        assert all("threshold" not in b for b in get_and_diff_bodies)
+
 
 async def test_should_support_async_cache_and_bundle_handles() -> None:
     cache_ring = Keyring(current=Keyring.generate_key())
@@ -457,3 +458,7 @@ async def test_should_support_async_cache_and_bundle_handles() -> None:
             "b-a": True,
             "b-b": True,
         }
+
+        get_and_diff_bodies = [b for op, b in recorded if op in ("get", "diff")]
+        assert len(get_and_diff_bodies) >= 3
+        assert all("threshold" not in b for b in get_and_diff_bodies)

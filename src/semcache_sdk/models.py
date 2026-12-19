@@ -87,7 +87,6 @@ class GetResult:
     cache_id: str
     encrypted: bool
     candidates: tuple[Candidate, ...]
-    threshold_applied: float
     reason: NoCandidatesReason | None = None
 
 
@@ -165,7 +164,6 @@ class DiffResult:
     from_side: DiffSide
     to_side: DiffSide
     answer_changed: bool | None
-    threshold: float
 
 
 def _empty_fields() -> dict[str, str]:

@@ -74,7 +74,6 @@ class CacheHandle:
         *,
         bundle_version: str | None = None,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetResult:
         return self._client.get(
@@ -83,7 +82,6 @@ class CacheHandle:
             bundle_version=bundle_version,
             question=question,
             k=k,
-            threshold=threshold,
             consistent=consistent,
             keyring=self._keyring,
         )
@@ -127,7 +125,6 @@ class CacheHandle:
         produce: Callable[[], ProducedAnswer],
         *,
         bundle_version: str | None = None,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetOrSetOutcome:
         return self._client.get_or_set(
@@ -136,7 +133,6 @@ class CacheHandle:
             bundle_version=bundle_version,
             question=question,
             produce=produce,
-            threshold=threshold,
             consistent=consistent,
             keyring=self._keyring,
             default_expire_in_seconds=self._default_expire_in_seconds,
@@ -173,8 +169,6 @@ class CacheHandle:
         from_version: str,
         to_version: str,
         question: str,
-        *,
-        threshold: float | None = None,
     ) -> DiffResult:
         return self._client.diff(
             self._cache_id,
@@ -182,7 +176,6 @@ class CacheHandle:
             from_version=from_version,
             to_version=to_version,
             question=question,
-            threshold=threshold,
             keyring=self._keyring,
         )
 
@@ -333,7 +326,6 @@ class BundleHandle:
         question: str,
         *,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetResult:
         return self._cache.get(
@@ -341,7 +333,6 @@ class BundleHandle:
             question,
             bundle_version=self._bundle_version,
             k=k,
-            threshold=threshold,
             consistent=consistent,
         )
 
@@ -373,7 +364,6 @@ class BundleHandle:
         question: str,
         produce: Callable[[], ProducedAnswer],
         *,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetOrSetOutcome:
         return self._cache.get_or_set(
@@ -381,7 +371,6 @@ class BundleHandle:
             question,
             produce,
             bundle_version=self._bundle_version,
-            threshold=threshold,
             consistent=consistent,
         )
 
@@ -401,15 +390,12 @@ class BundleHandle:
         from_version: str,
         to_version: str,
         question: str,
-        *,
-        threshold: float | None = None,
     ) -> DiffResult:
         return self._cache.diff(
             self._bundle_id,
             from_version,
             to_version,
             question,
-            threshold=threshold,
         )
 
     def list_entries(
@@ -521,7 +507,6 @@ class AsyncCacheHandle:
         *,
         bundle_version: str | None = None,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetResult:
         return await self._client.get(
@@ -530,7 +515,6 @@ class AsyncCacheHandle:
             bundle_version=bundle_version,
             question=question,
             k=k,
-            threshold=threshold,
             consistent=consistent,
             keyring=self._keyring,
         )
@@ -574,7 +558,6 @@ class AsyncCacheHandle:
         produce: Callable[[], Awaitable[ProducedAnswer]],
         *,
         bundle_version: str | None = None,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetOrSetOutcome:
         return await self._client.get_or_set(
@@ -583,7 +566,6 @@ class AsyncCacheHandle:
             bundle_version=bundle_version,
             question=question,
             produce=produce,
-            threshold=threshold,
             consistent=consistent,
             keyring=self._keyring,
             default_expire_in_seconds=self._default_expire_in_seconds,
@@ -624,8 +606,6 @@ class AsyncCacheHandle:
         from_version: str,
         to_version: str,
         question: str,
-        *,
-        threshold: float | None = None,
     ) -> DiffResult:
         return await self._client.diff(
             self._cache_id,
@@ -633,7 +613,6 @@ class AsyncCacheHandle:
             from_version=from_version,
             to_version=to_version,
             question=question,
-            threshold=threshold,
             keyring=self._keyring,
         )
 
@@ -784,7 +763,6 @@ class AsyncBundleHandle:
         question: str,
         *,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetResult:
         return await self._cache.get(
@@ -792,7 +770,6 @@ class AsyncBundleHandle:
             question,
             bundle_version=self._bundle_version,
             k=k,
-            threshold=threshold,
             consistent=consistent,
         )
 
@@ -824,7 +801,6 @@ class AsyncBundleHandle:
         question: str,
         produce: Callable[[], Awaitable[ProducedAnswer]],
         *,
-        threshold: float | None = None,
         consistent: bool = False,
     ) -> GetOrSetOutcome:
         return await self._cache.get_or_set(
@@ -832,7 +808,6 @@ class AsyncBundleHandle:
             question,
             produce,
             bundle_version=self._bundle_version,
-            threshold=threshold,
             consistent=consistent,
         )
 
@@ -852,15 +827,12 @@ class AsyncBundleHandle:
         from_version: str,
         to_version: str,
         question: str,
-        *,
-        threshold: float | None = None,
     ) -> DiffResult:
         return await self._cache.diff(
             self._bundle_id,
             from_version,
             to_version,
             question,
-            threshold=threshold,
         )
 
     async def list_entries(

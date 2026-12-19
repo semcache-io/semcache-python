@@ -200,7 +200,6 @@ class Client:
         question: str,
         bundle_version: str | None = None,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
         keyring: Keyring | None = None,
         _timeout: float | None = None,
@@ -212,7 +211,6 @@ class Client:
             bundle_version=bundle_version,
             question=question,
             k=k,
-            threshold=threshold,
             consistent=consistent,
         )
         data = self._request_json(
@@ -493,7 +491,6 @@ class Client:
         from_version: str,
         to_version: str,
         question: str,
-        threshold: float | None = None,
         keyring: Keyring | None = None,
     ) -> DiffResult:
         cid = normalize_cache_id(cache_id)
@@ -504,8 +501,6 @@ class Client:
             "to_version": to_version,
             "question": question,
         }
-        if threshold is not None:
-            payload["threshold"] = threshold
         data = self._request_json(
             "POST",
             f"/v1/caches/{cid}/diff",
@@ -530,7 +525,6 @@ class Client:
         question: str,
         produce: Callable[[], ProducedAnswer],
         bundle_version: str | None = None,
-        threshold: float | None = None,
         consistent: bool = False,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
@@ -544,7 +538,6 @@ class Client:
                 bundle_version=bundle_version,
                 question=question,
                 k=1,
-                threshold=threshold,
                 consistent=consistent,
                 keyring=keyring,
                 _timeout=self._get_timeout,
@@ -742,7 +735,6 @@ class AsyncClient:
         question: str,
         bundle_version: str | None = None,
         k: int | None = 1,
-        threshold: float | None = None,
         consistent: bool = False,
         keyring: Keyring | None = None,
         _timeout: float | None = None,
@@ -754,7 +746,6 @@ class AsyncClient:
             bundle_version=bundle_version,
             question=question,
             k=k,
-            threshold=threshold,
             consistent=consistent,
         )
         data = await self._request_json(
@@ -1037,7 +1028,6 @@ class AsyncClient:
         from_version: str,
         to_version: str,
         question: str,
-        threshold: float | None = None,
         keyring: Keyring | None = None,
     ) -> DiffResult:
         cid = normalize_cache_id(cache_id)
@@ -1048,8 +1038,6 @@ class AsyncClient:
             "to_version": to_version,
             "question": question,
         }
-        if threshold is not None:
-            payload["threshold"] = threshold
         data = await self._request_json(
             "POST",
             f"/v1/caches/{cid}/diff",
@@ -1074,7 +1062,6 @@ class AsyncClient:
         question: str,
         produce: Callable[[], Awaitable[ProducedAnswer]],
         bundle_version: str | None = None,
-        threshold: float | None = None,
         consistent: bool = False,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
@@ -1088,7 +1075,6 @@ class AsyncClient:
                 bundle_version=bundle_version,
                 question=question,
                 k=1,
-                threshold=threshold,
                 consistent=consistent,
                 keyring=keyring,
                 _timeout=self._get_timeout,
