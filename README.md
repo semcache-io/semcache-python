@@ -1,0 +1,202 @@
+# semcache-sdk
+
+Official Python SDK for [Semcache](https://semcache.io) — semantic and exact caching for LLM, RAG, and AI agent responses, with versioned knowledge bundles and optional client-side AES-256-GCM encryption.
+
+- **Python 3.11+** with strict PEP 561 typing (`py.typed`)
+- **Sync & Async** clients (`Client` and `AsyncClient`)
+- **Porcelain handles** (`client.cache(...)` and `cache.bundle(...)`) layered cleanly over the **Plumbing API**
+- **Graceful degradation** in `get_or_set` so cache outages never take down your LLM path
+- **Zero-knowledge client-side encryption** (`Keyring` with seamless key rotation)
+
+## Installation
+
+```bash
+pip install semcache-sdk
+```
+
+Or with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv add semcache-sdk
+```
+
+## Quickstart (Porcelain API)
+
+Bind your cache and document bundle once, then wrap your LLM call with `get_or_set`. Repeated and paraphrased questions hit the cache in milliseconds instead of paying for another LLM round trip.
+
+```python
+import os
+from semcache_sdk import Client, GetOrSetHit, ProducedAnswer, bundle_version
+
+doc_version = bundle_version([
+    ("handbook.md", "Refunds are available within 14 days of purchase."),
+    ("faq.md", "Annual plans can be canceled any time before renewal."),
+])
+
+with Client(api_key=os.environ["SEMCACHE_API_KEY"]) as client:
+    cache = client.cache(
+        os.environ["SEMCACHE_CACHE_ID"],
+        default_expire_in_seconds=86_400,  # 24h default TTL
+    )
+    docs = cache.bundle("customer-handbook", doc_version)
+
+    outcome = docs.get_or_set(
+        "How many days do I have to request a refund?",
+        lambda: ProducedAnswer(
+            answer="You can request a refund within 14 days of purchase.",
+        ),
+    )
+
+    if isinstance(outcome, GetOrSetHit):
+        print(f"Cache hit ({outcome.matched_by}, p={outcome.probability:.2f}): {outcome.answer}")
+    else:
+        print(f"Cache miss (stored={outcome.stored}, degraded={outcome.degraded}): {outcome.answer}")
+```
+
+When a document changes, compute a new `bundle_version(...)` and switch handles with `.version(...)`:
+
+```python
+v2 = docs.version("v2")
+diff = docs.diff("v1", "v2", "How many days do I have to request a refund?")
+print("Answer changed:", diff.answer_changed)
+```
+
+## Async Quickstart
+
+`AsyncClient` mirrors the entire synchronous API with `async`/`await` and `async for` auto-pagination:
+
+```python
+import asyncio
+import os
+from semcache_sdk import AsyncClient, ProducedAnswer
+
+async def main() -> None:
+    async with AsyncClient(api_key=os.environ["SEMCACHE_API_KEY"]) as client:
+        cache = client.cache(os.environ["SEMCACHE_CACHE_ID"])
+        bundle = cache.bundle("customer-handbook", "v1")
+
+        async def call_llm() -> ProducedAnswer:
+            return ProducedAnswer("Refunds are available within 14 days.")
+
+        outcome = await bundle.get_or_set("What is the refund policy?", call_llm)
+        print(outcome.answer)
+
+        async for entry in bundle.iter_entries(include_answers=True, page_size=100):
+            print(entry.question, "->", entry.answer)
+
+asyncio.run(main())
+```
+
+## TTL & Expiration
+
+Set a default TTL on a scoped cache handle, or override it per write with `expire_in_seconds` or an explicit `expire_at` timestamp (mutually exclusive):
+
+```python
+from datetime import UTC, datetime, timedelta
+from semcache_sdk import ProducedAnswer
+
+cache = client.cache(cache_id, default_expire_in_seconds=3600)
+
+# Uses cache default (3600s)
+cache.set("handbook", "What is the SLA?", "99.9% uptime.")
+
+# Override with a shorter relative TTL
+cache.set("handbook", "What is today's status?", "All systems green.", expire_in_seconds=300)
+
+# Override with an absolute UTC expiration timestamp
+cache.set(
+    "handbook",
+    "When does the Q1 promo end?",
+    "March 31.",
+    expire_at=datetime.now(UTC) + timedelta(days=7),
+)
+
+# Inside get_or_set, control cacheability and TTL per produced answer
+cache.get_or_set(
+    "handbook",
+    "What is my account balance?",
+    lambda: ProducedAnswer("Your balance is $42.00.", cacheable=False),
+)
+```
+
+## Client-Side Encryption
+
+For encrypted caches, answers are encrypted locally with client-side AES-256-GCM before leaving your application and decrypted locally on reads. Your encryption keys never leave your infrastructure.
+
+```python
+import os
+from semcache_sdk import Client, Keyring
+
+# Generate a new 256-bit key once and store it in your secrets manager
+new_key_b64 = Keyring.generate_key_base64()
+
+# Configure active key and previous keys for zero-downtime key rotation
+keyring = Keyring(
+    current=os.environ["SEMCACHE_ENCRYPTION_KEY"],
+    previous=[os.environ["SEMCACHE_PREVIOUS_KEY"]],
+)
+
+# Attach at the client level or override per cache handle
+with Client(api_key=os.environ["SEMCACHE_API_KEY"]) as client:
+    secure_cache = client.cache(os.environ["SEMCACHE_ENCRYPTED_CACHE_ID"], keyring=keyring)
+    secure_cache.set("contracts/acme", "What is the termination notice?", "30 days written notice.")
+    hit = secure_cache.get("contracts/acme", "How much notice to terminate?")
+    print(hit.candidates[0].answer)
+```
+
+## Multi-Region
+
+By default, requests target `https://api.semcache.io`. You can pin a client to a specific regional endpoint using `region` (mutually exclusive with `endpoint`) or discover available regions dynamically:
+
+```python
+from semcache_sdk import Client, SemcacheError
+
+with Client(api_key="...", region="eu-central-1") as client:
+    regions = client.list_regions()
+    for r in regions.regions:
+        print(r.id, r.endpoint, r.accepts_new_caches)
+
+    try:
+        client.get(cache_id, bundle_id="docs", question="What is the SLA?")
+    except SemcacheError as err:
+        if err.kind == "wrong_region" and err.endpoint:
+            print(f"Cache is hosted in {err.region}: {err.endpoint}")
+```
+
+## Graceful Degradation & Error Handling
+
+`get_or_set` degrades gracefully on transient cache errors (`err.is_degradable()` — `unavailable`, `rate_limited`, `deadline_exceeded`), invoking your `produce` callback and returning `GetOrSetMiss(..., degraded=True, stored=False, degrade_error=err)`. Non-degradable errors such as `401 unauthorized` or `421 wrong_region` propagate immediately.
+
+Best-effort writes after a cache miss catch `SemcacheError` and return `GetOrSetMiss(..., stored=False, store_error=err)` so your application still returns the freshly produced answer.
+
+## Plumbing API
+
+For direct, explicit control over every API call, use `Client` or `AsyncClient` directly. All 9 public endpoints are exposed:
+
+| Method | Endpoint |
+|---|---|
+| `list_regions()` | `GET /v1/regions` |
+| `get(cache_id, ...)` | `POST /v1/caches/{cache_id}/get` |
+| `set(cache_id, ...)` | `POST /v1/caches/{cache_id}/set` |
+| `delete(cache_id, ...)` | `POST /v1/caches/{cache_id}/delete` |
+| `delete_bundle(cache_id, ...)` | `POST /v1/caches/{cache_id}/delete-bundle` |
+| `diff(cache_id, ...)` | `POST /v1/caches/{cache_id}/diff` |
+| `list_entries(cache_id, ...)` | `POST /v1/caches/{cache_id}/entries` |
+| `list_bundles(cache_id, ...)` | `POST /v1/caches/{cache_id}/bundles` |
+| `bundle_versions(cache_id, ...)` | `POST /v1/caches/{cache_id}/versions` |
+
+Additional helpers available on clients and handles:
+- `get_or_set(...)` — read-through helper with `get_timeout`, graceful degradation, and best-effort write
+- `iter_entries(...)`, `iter_bundles(...)`, `iter_bundle_versions(...)` — lazy auto-paginating iterators
+- `delete_bundles(cache_id, bundle_ids, concurrency=8)` — bounded-concurrency batch deletion
+- Conditional writes on `set(...)` using `only_if_new=True`, `if_match=etag`, or `if_revision=n` (never retried on transient failures)
+- Custom retry policies via `RetryPolicy(max_attempts=3, initial_backoff=0.1, max_backoff=1.0)`
+
+## Documentation & Support
+
+- Documentation: [semcache.io/docs](https://semcache.io/docs)
+- Issues: [github.com/semcache-io/semcache-python/issues](https://github.com/semcache-io/semcache-python/issues)
+
+## License
+
+MIT © 2026 Oonga Studio LTD. See [LICENSE](LICENSE).

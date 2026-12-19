@@ -1,0 +1,59 @@
+[project]
+name = "semcache-sdk"
+version = "0.1.0"
+description = "Official Python SDK for Semcache semantic caching with optional client-side AES-256-GCM encryption."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Oonga Studio LTD", email = "support@oonga.studio" }]
+requires-python = ">=3.11"
+keywords = ["semcache", "semantic-cache", "llm", "rag", "cache", "ai", "encryption"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "httpx2>=2.18,<3",
+    "cryptography>=44.0",
+]
+
+[project.urls]
+Homepage = "https://semcache.io"
+Documentation = "https://semcache.io/docs"
+Repository = "https://github.com/semcache-io/semcache-python"
+Issues = "https://github.com/semcache-io/semcache-python/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "pyright>=1.1.390",
+    "ruff>=0.8",
+    "pytest-cov>=7.1.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<1.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests/unit"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "strict"
+include = ["src", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

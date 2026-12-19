@@ -1,0 +1,719 @@
+from __future__ import annotations
+
+import base64
+import email.utils
+import logging
+import random
+import time
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import UTC, datetime
+from typing import Any, TypeVar, cast
+from urllib.parse import urlparse
+
+import httpx2
+
+from semcache_sdk.crypto import Keyring, decrypt_envelope, encrypt_envelope
+from semcache_sdk.models import (
+    DEFAULT_BUNDLE_VERSION,
+    DEFAULT_ENDPOINT,
+    BundleSummaryRecord,
+    BundleVersionRecord,
+    BundleVersionsPage,
+    Candidate,
+    DiffResult,
+    DiffSide,
+    EntryRecord,
+    GetResult,
+    ListBundlesPage,
+    ListEntriesResult,
+    MatchedBy,
+    NoCandidatesReason,
+    RegionInfo,
+    RegionsResult,
+    RetryPolicy,
+    SemcacheError,
+    SetResult,
+    validate_expiry_options,
+)
+
+logger = logging.getLogger("semcache_sdk")
+
+_T = TypeVar("_T")
+
+_STATUS_TO_KIND: dict[int, str] = {
+    400: "invalid_input",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    421: "wrong_region",
+    429: "rate_limited",
+    502: "unavailable",
+    503: "unavailable",
+    504: "deadline_exceeded",
+}
+
+
+def validate_endpoint(endpoint: str) -> tuple[str, bool]:
+    trimmed = endpoint.strip().rstrip("/")
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"invalid endpoint '{endpoint}': expected http:// or https:// URL")
+    is_loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    return trimmed, is_loopback
+
+
+def regional_endpoint(region: str) -> str:
+    """Build the regional API endpoint URL for a Semcache region identifier."""
+    trimmed = region.strip()
+    valid = (
+        trimmed == region
+        and 2 <= len(trimmed) <= 32
+        and trimmed[0].isascii()
+        and trimmed[0].islower()
+        and trimmed[-1].isascii()
+        and (trimmed[-1].islower() or trimmed[-1].isdigit())
+        and all(
+            ch.isascii() and (ch.islower() or ch.isdigit() or ch == "-")
+            for ch in trimmed
+        )
+        and "--" not in trimmed
+    )
+    if not valid:
+        raise ValueError(
+            f"invalid region '{region}': expected lowercase region identifier like 'eu-central-1'"
+        )
+    return f"https://{trimmed}.api.semcache.io"
+
+
+def resolve_endpoint(endpoint: str | None, region: str | None) -> tuple[str, bool]:
+    if endpoint is not None and region is not None:
+        raise ValueError("specify either 'endpoint' or 'region', not both")
+    if endpoint is not None:
+        return validate_endpoint(endpoint)
+    if region is not None:
+        return validate_endpoint(regional_endpoint(region))
+    return validate_endpoint(DEFAULT_ENDPOINT)
+
+
+def normalize_cache_id(cache_id: str | uuid.UUID) -> str:
+    return str(cache_id if isinstance(cache_id, uuid.UUID) else uuid.UUID(str(cache_id)))
+
+
+def validate_page_size(page_size: int | None) -> None:
+    if page_size is None:
+        return
+    if isinstance(page_size, bool) or page_size <= 0:
+        raise ValueError("page_size must be > 0")
+
+
+def validate_concurrency(concurrency: int) -> int:
+    if isinstance(concurrency, bool) or concurrency < 1:
+        raise ValueError("concurrency must be >= 1")
+    return concurrency
+
+
+def validate_set_options(
+    *,
+    only_if_new: bool,
+    if_match: str | None,
+    if_revision: int | None,
+    expire_in_seconds: int | None,
+    expire_at: datetime | str | None,
+) -> None:
+    validate_expiry_options(expire_in_seconds, expire_at)
+    if if_revision is not None and (isinstance(if_revision, bool) or if_revision < 1):
+        raise ValueError("if_revision must be >= 1")
+    preconditions = (
+        int(bool(only_if_new)) + int(if_match is not None) + int(if_revision is not None)
+    )
+    if preconditions > 1:
+        raise ValueError("specify at most one of 'only_if_new', 'if_match', or 'if_revision'")
+
+
+def parse_retry_after(raw: str | None, now: float | None = None) -> float | None:
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return float(int(s))
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    ref = time.time() if now is None else now
+    return max(0.0, dt.timestamp() - ref)
+
+
+def compute_backoff(attempt: int, policy: RetryPolicy, retry_after_s: float | None) -> float:
+    if retry_after_s is not None:
+        return max(0.0, retry_after_s)
+    cap = min(policy.max_backoff, policy.initial_backoff * (2 ** max(0, attempt - 1)))
+    if cap <= 0:
+        return 0.0
+    return random.uniform(0.0, cap)
+
+
+def is_retryable(err: SemcacheError) -> bool:
+    return err.is_retryable()
+
+
+def is_degradable(err: SemcacheError) -> bool:
+    return err.is_degradable()
+
+
+def decode_error_response(resp: httpx2.Response) -> SemcacheError:
+    status = resp.status_code
+    retry_after_s = parse_retry_after(resp.headers.get("retry-after"))
+    retry_after_ms = int(round(retry_after_s * 1000)) if retry_after_s is not None else None
+    request_id = resp.headers.get("x-request-id")
+
+    content_type = resp.headers.get("content-type", "")
+    if "json" in content_type:
+        try:
+            body: Any = resp.json()
+            if isinstance(body, dict):
+                body_dict = cast(dict[str, Any], body)
+                kind = str(body_dict.get("kind") or _STATUS_TO_KIND.get(status, "internal"))
+                detail = str(body_dict.get("detail") or body_dict.get("title") or f"HTTP {status}")
+                raw_fields = body_dict.get("fields")
+                fields: dict[str, str] = {}
+                if isinstance(raw_fields, list):
+                    for entry in cast(list[Any], raw_fields):
+                        if isinstance(entry, dict):
+                            entry_dict = cast(dict[str, Any], entry)
+                            field_name = entry_dict.get("field")
+                            field_msg = entry_dict.get("message")
+                            if isinstance(field_name, str) and field_msg is not None:
+                                fields[field_name] = str(field_msg)
+                elif isinstance(raw_fields, dict):
+                    raw_fields_dict = cast(dict[Any, Any], raw_fields)
+                    for k, v in raw_fields_dict.items():
+                        fields[str(k)] = str(v)
+                req_id = body_dict.get("request_id") or request_id
+                ra_ms = body_dict.get("retry_after_ms")
+                if isinstance(ra_ms, int) and not isinstance(ra_ms, bool):
+                    retry_after_ms = ra_ms
+                raw_region = body_dict.get("region")
+                raw_endpoint = body_dict.get("endpoint")
+                return SemcacheError(
+                    kind=kind,
+                    status=status,
+                    detail=detail,
+                    fields=fields,
+                    request_id=str(req_id) if req_id is not None else None,
+                    retry_after_ms=retry_after_ms,
+                    region=str(raw_region) if isinstance(raw_region, str) else None,
+                    endpoint=str(raw_endpoint) if isinstance(raw_endpoint, str) else None,
+                )
+        except Exception:
+            pass
+
+    return SemcacheError(
+        kind=_STATUS_TO_KIND.get(status, "internal"),
+        status=status,
+        detail=f"HTTP {status} error",
+        request_id=request_id,
+        retry_after_ms=retry_after_ms,
+    )
+
+
+def map_transport_error(exc: Exception) -> SemcacheError:
+    if isinstance(exc, httpx2.TimeoutException):
+        return SemcacheError(
+            kind="deadline_exceeded",
+            status=504,
+            detail=f"request timed out: {exc}",
+        )
+    return SemcacheError(
+        kind="unavailable",
+        status=503,
+        detail=f"HTTP transport error: {exc}",
+    )
+
+
+def decode_json_object(resp: httpx2.Response) -> dict[str, Any]:
+    try:
+        body: Any = resp.json()
+    except Exception as exc:
+        raise SemcacheError(
+            kind="internal",
+            status=resp.status_code,
+            detail=f"invalid JSON response from server: {exc}",
+            request_id=resp.headers.get("x-request-id"),
+        ) from exc
+    if not isinstance(body, dict):
+        raise SemcacheError(
+            kind="internal",
+            status=resp.status_code,
+            detail="expected JSON object response from server",
+            request_id=resp.headers.get("x-request-id"),
+        )
+    return cast(dict[str, Any], body)
+
+
+def decode_regions_response(data: dict[str, Any]) -> RegionsResult:
+    items: list[RegionInfo] = []
+    for raw in cast(list[dict[str, Any]], data.get("regions", [])):
+        items.append(
+            RegionInfo(
+                id=str(raw["id"]),
+                label=str(raw["label"]),
+                short_label=str(raw["short_label"]),
+                endpoint=str(raw["endpoint"]),
+                accepts_new_caches=bool(raw["accepts_new_caches"]),
+            )
+        )
+    return RegionsResult(
+        global_endpoint=str(data["global_endpoint"]),
+        regions=tuple(items),
+    )
+
+
+def build_get_payload(
+    *,
+    bundle_id: str,
+    bundle_version: str | None,
+    question: str,
+    k: int | None,
+    threshold: float | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "question": question,
+    }
+    if bundle_version is not None:
+        payload["bundle_version"] = bundle_version
+    if k is not None:
+        payload["k"] = k
+    if threshold is not None:
+        payload["threshold"] = threshold
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def build_set_payload(
+    *,
+    cache_id: str,
+    bundle_id: str,
+    bundle_version: str | None,
+    question: str,
+    answer: str,
+    keyring: Keyring | None,
+    only_if_new: bool,
+    if_match: str | None,
+    if_revision: int | None,
+    expire_in_seconds: int | None,
+    expire_at: datetime | str | None,
+) -> tuple[dict[str, Any], bool]:
+    validate_set_options(
+        only_if_new=only_if_new,
+        if_match=if_match,
+        if_revision=if_revision,
+        expire_in_seconds=expire_in_seconds,
+        expire_at=expire_at,
+    )
+
+    wire_answer = answer
+    answer_encrypted: bool | None = None
+    effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+    if keyring is not None:
+        encrypted_payload = encrypt_envelope(
+            keyring,
+            cache_id,
+            bundle_id,
+            effective_version,
+            question,
+            answer,
+        )
+        wire_answer = base64.b64encode(encrypted_payload).decode("ascii")
+        answer_encrypted = True
+
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "question": question,
+        "answer": wire_answer,
+    }
+    if bundle_version is not None:
+        payload["bundle_version"] = bundle_version
+    if answer_encrypted is not None:
+        payload["answer_encrypted"] = answer_encrypted
+    if only_if_new:
+        payload["only_if_new"] = True
+    if if_match is not None:
+        payload["if_match"] = if_match
+    if if_revision is not None:
+        payload["if_revision"] = if_revision
+    if expire_in_seconds is not None:
+        payload["expire_in_seconds"] = expire_in_seconds
+    if expire_at is not None:
+        payload["expire_at"] = (
+            expire_at.isoformat() if isinstance(expire_at, datetime) else expire_at
+        )
+
+    is_conditional = only_if_new or (if_match is not None) or (if_revision is not None)
+    return payload, (not is_conditional)
+
+
+def build_delete_payload(
+    *,
+    bundle_id: str,
+    bundle_version: str | None,
+    question: str,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "question": question,
+    }
+    if bundle_version is not None:
+        payload["bundle_version"] = bundle_version
+    return payload
+
+
+def _decrypt_answer_b64(
+    encoded: str,
+    *,
+    keyring: Keyring,
+    cache_id: str,
+    bundle_id: str,
+    bundle_version: str,
+    question: str,
+) -> str | None:
+    try:
+        env_bytes = base64.b64decode(encoded.strip(), validate=True)
+        return decrypt_envelope(
+            keyring,
+            cache_id,
+            bundle_id,
+            bundle_version,
+            question,
+            env_bytes,
+        )
+    except Exception as exc:
+        logger.warning(
+            "skipping answer that failed keyring decryption (cache_id=%s): %s",
+            cache_id,
+            exc,
+        )
+        return None
+
+
+def _parse_candidate(
+    raw: dict[str, Any],
+    *,
+    encrypted: bool,
+    keyring: Keyring | None,
+    cache_id: str,
+    bundle_id: str,
+    bundle_version: str,
+) -> Candidate | None:
+    question = str(raw["question"])
+    answer = str(raw["answer"])
+    if encrypted and keyring is not None:
+        decrypted = _decrypt_answer_b64(
+            answer,
+            keyring=keyring,
+            cache_id=cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            question=question,
+        )
+        if decrypted is None:
+            return None
+        answer = decrypted
+
+    return Candidate(
+        question=question,
+        answer=answer,
+        etag=str(raw["etag"]),
+        probability=float(raw["probability"]),
+        matched_by=cast(MatchedBy, str(raw["matched_by"])),
+        revision=int(raw.get("revision", 1)),
+    )
+
+
+def decode_get_response(
+    data: dict[str, Any],
+    *,
+    keyring: Keyring | None,
+    cache_id: str,
+    bundle_id: str,
+    bundle_version: str | None,
+) -> GetResult:
+    encrypted = bool(data["encrypted"])
+    effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+    candidates: list[Candidate] = []
+    for raw_cand in cast(list[dict[str, Any]], data.get("candidates", [])):
+        parsed = _parse_candidate(
+            raw_cand,
+            encrypted=encrypted,
+            keyring=keyring,
+            cache_id=cache_id,
+            bundle_id=bundle_id,
+            bundle_version=effective_version,
+        )
+        if parsed is not None:
+            candidates.append(parsed)
+    reason_raw = data.get("reason")
+    return GetResult(
+        cache_id=str(data["cache_id"]),
+        encrypted=encrypted,
+        candidates=tuple(candidates),
+        threshold_applied=float(data["threshold_applied"]),
+        reason=cast(NoCandidatesReason, str(reason_raw)) if reason_raw is not None else None,
+    )
+
+
+def decode_set_response(data: dict[str, Any]) -> SetResult:
+    etag_raw = data.get("etag")
+    rev_raw = data.get("revision")
+    return SetResult(
+        cache_id=str(data["cache_id"]),
+        stored=bool(data["stored"]),
+        etag=str(etag_raw) if etag_raw is not None else None,
+        revision=int(rev_raw) if rev_raw is not None else None,
+    )
+
+
+def decode_versions_response(data: dict[str, Any]) -> BundleVersionsPage:
+    items: list[BundleVersionRecord] = []
+    for raw in cast(list[dict[str, Any]], data.get("items", [])):
+        prev = raw.get("previous_version")
+        items.append(
+            BundleVersionRecord(
+                bundle_version=str(raw["bundle_version"]),
+                first_seen_at=str(raw["first_seen_at"]),
+                previous_version=str(prev) if prev is not None else None,
+            )
+        )
+    nc = data.get("next_cursor")
+    return BundleVersionsPage(
+        items=tuple(items),
+        next_cursor=str(nc) if nc is not None else None,
+    )
+
+
+def decode_diff_response(
+    data: dict[str, Any],
+    *,
+    keyring: Keyring | None,
+    cache_id: str,
+    bundle_id: str,
+    from_version: str,
+    to_version: str,
+) -> DiffResult:
+    encrypted = bool(data["encrypted"])
+
+    def _side(raw_side: dict[str, Any], ver: str) -> DiffSide:
+        raw_cand = raw_side.get("candidate")
+        cand = (
+            _parse_candidate(
+                cast(dict[str, Any], raw_cand),
+                encrypted=encrypted,
+                keyring=keyring,
+                cache_id=cache_id,
+                bundle_id=bundle_id,
+                bundle_version=ver,
+            )
+            if isinstance(raw_cand, dict)
+            else None
+        )
+        digest_raw = raw_side.get("answer_digest")
+        reason_raw = raw_side.get("reason")
+        return DiffSide(
+            bundle_version=str(raw_side["bundle_version"]),
+            candidate=cand,
+            answer_digest=str(digest_raw) if digest_raw is not None else None,
+            reason=cast(NoCandidatesReason, str(reason_raw)) if reason_raw is not None else None,
+        )
+
+    from_side = _side(cast(dict[str, Any], data["from"]), from_version)
+    to_side = _side(cast(dict[str, Any], data["to"]), to_version)
+
+    raw_changed = data.get("answer_changed")
+    answer_changed: bool | None = bool(raw_changed) if raw_changed is not None else None
+    if encrypted and keyring is not None:
+        if from_side.candidate is not None and to_side.candidate is not None:
+            answer_changed = from_side.candidate.answer != to_side.candidate.answer
+        else:
+            answer_changed = None
+
+    return DiffResult(
+        cache_id=str(data["cache_id"]),
+        encrypted=encrypted,
+        question=str(data["question"]),
+        from_side=from_side,
+        to_side=to_side,
+        answer_changed=answer_changed,
+        threshold=float(data["threshold"]),
+    )
+
+
+def build_list_entries_payload(
+    *,
+    bundle_id: str | None,
+    bundle_version: str | None,
+    match: str | None,
+    include_answers: bool,
+    all_versions: bool,
+    limit: int | None,
+    cursor: str | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if bundle_id is not None:
+        payload["bundle_id"] = bundle_id
+    if bundle_version is not None:
+        payload["bundle_version"] = bundle_version
+    if match is not None:
+        payload["match"] = match
+    if include_answers:
+        payload["include_answers"] = True
+    if all_versions:
+        payload["all_versions"] = True
+    if limit is not None:
+        payload["limit"] = limit
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def decode_list_entries_response(
+    data: dict[str, Any],
+    *,
+    keyring: Keyring | None,
+    cache_id: str,
+) -> ListEntriesResult:
+    encrypted = bool(data["encrypted"])
+    items: list[EntryRecord] = []
+    for raw in cast(list[dict[str, Any]], data.get("items", [])):
+        bid = str(raw["bundle_id"])
+        bver = str(raw["bundle_version"])
+        question = str(raw["question"])
+        raw_ans = raw.get("answer")
+        answer: str | None = str(raw_ans) if raw_ans is not None else None
+        if encrypted and keyring is not None and answer is not None:
+            answer = _decrypt_answer_b64(
+                answer,
+                keyring=keyring,
+                cache_id=cache_id,
+                bundle_id=bid,
+                bundle_version=bver,
+                question=question,
+            )
+        exp = raw.get("expires_at")
+        items.append(
+            EntryRecord(
+                id=str(raw["id"]),
+                bundle_id=bid,
+                bundle_version=bver,
+                question=question,
+                answer=answer,
+                answer_bytes=int(raw["answer_bytes"]),
+                etag=str(raw["etag"]),
+                created_at=str(raw["created_at"]),
+                updated_at=str(raw["updated_at"]),
+                expires_at=str(exp) if exp is not None else None,
+                revision=int(raw.get("revision", 1)),
+            )
+        )
+    nc = data.get("next_cursor")
+    return ListEntriesResult(
+        cache_id=str(data["cache_id"]),
+        encrypted=encrypted,
+        items=tuple(items),
+        next_cursor=str(nc) if nc is not None else None,
+    )
+
+
+def build_list_bundles_payload(
+    *,
+    match: str | None,
+    limit: int | None,
+    cursor: str | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if match is not None:
+        payload["match"] = match
+    if limit is not None:
+        payload["limit"] = limit
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def decode_list_bundles_response(data: dict[str, Any]) -> ListBundlesPage:
+    items: list[BundleSummaryRecord] = []
+    for raw in cast(list[dict[str, Any]], data.get("items", [])):
+        items.append(
+            BundleSummaryRecord(
+                bundle_id=str(raw["bundle_id"]),
+                created_at=str(raw["created_at"]),
+                version_count=int(raw["version_count"]),
+                entry_count=int(raw["entry_count"]),
+            )
+        )
+    nc = data.get("next_cursor")
+    return ListBundlesPage(
+        items=tuple(items),
+        next_cursor=str(nc) if nc is not None else None,
+    )
+
+
+def paginate_sync(
+    fetch_page: Callable[[str | None], tuple[tuple[_T, ...], str | None]],
+    *,
+    cursor: str | None = None,
+) -> Iterator[_T]:
+    """Iterate across cursor-paginated pages while guarding against empty or repeated cursors."""
+    seen_cursors: set[str] = set()
+    next_cursor = cursor
+    if next_cursor is not None:
+        if not next_cursor:
+            return
+        seen_cursors.add(next_cursor)
+
+    while True:
+        items, nc = fetch_page(next_cursor)
+        yield from items
+        if not nc or nc in seen_cursors:
+            return
+        seen_cursors.add(nc)
+        next_cursor = nc
+
+
+async def paginate_async(
+    fetch_page: Callable[[str | None], Awaitable[tuple[tuple[_T, ...], str | None]]],
+    *,
+    cursor: str | None = None,
+) -> AsyncIterator[_T]:
+    """Asynchronously iterate across cursor-paginated pages with empty/repeated cursor guards."""
+    seen_cursors: set[str] = set()
+    next_cursor = cursor
+    if next_cursor is not None:
+        if not next_cursor:
+            return
+        seen_cursors.add(next_cursor)
+
+    while True:
+        items, nc = await fetch_page(next_cursor)
+        for item in items:
+            yield item
+        if not nc or nc in seen_cursors:
+            return
+        seen_cursors.add(nc)
+        next_cursor = nc

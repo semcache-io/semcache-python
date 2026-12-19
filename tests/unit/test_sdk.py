@@ -1,0 +1,1316 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import email.utils
+import json
+import threading
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx2
+import pytest
+
+from semcache_sdk import (
+    DEFAULT_BUNDLE_VERSION,
+    DEFAULT_ENDPOINT,
+    AsyncClient,
+    Client,
+    GetOrSetHit,
+    GetOrSetMiss,
+    Keyring,
+    ProducedAnswer,
+    RegionInfo,
+    RegionsResult,
+    RetryPolicy,
+    SemcacheError,
+    encrypt_envelope,
+    regional_endpoint,
+)
+from semcache_sdk._http import (
+    compute_backoff,
+    decode_error_response,
+    parse_retry_after,
+    validate_endpoint,
+)
+
+CACHE_ID = "01960000-0000-7000-8000-000000000001"
+
+
+def _make_plumbing_handler(
+    captured: list[tuple[str, str, dict[str, Any] | None]],
+    *,
+    keyring: Keyring | None = None,
+) -> Any:
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body: dict[str, Any] | None = (
+            json.loads(req.content.decode("utf-8")) if req.content else None
+        )
+        captured.append((req.method, req.url.path, body))
+
+        if req.method == "GET" and req.url.path == "/v1/regions":
+            return httpx2.Response(
+                200,
+                json={
+                    "global_endpoint": "https://api.semcache.io",
+                    "regions": [
+                        {
+                            "id": "us-east-1",
+                            "label": "US East (Virginia)",
+                            "short_label": "US East",
+                            "endpoint": "https://us-east-1.api.semcache.io",
+                            "accepts_new_caches": True,
+                        },
+                        {
+                            "id": "eu-central-1",
+                            "label": "EU Central (Frankfurt)",
+                            "short_label": "EU Central",
+                            "endpoint": "https://eu-central-1.api.semcache.io",
+                            "accepts_new_caches": False,
+                        },
+                    ],
+                },
+            )
+
+        op = req.url.path.rsplit("/", 1)[-1]
+        if op == "set":
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "aa" * 32, "revision": 1},
+            )
+        if op == "get":
+            ans = "A"
+            enc = False
+            if keyring is not None:
+                ver = str((body or {}).get("bundle_version", DEFAULT_BUNDLE_VERSION))
+                ans = base64.b64encode(
+                    encrypt_envelope(keyring, CACHE_ID, "b1", ver, "Q?", "A")
+                ).decode("ascii")
+                enc = True
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": enc,
+                    "candidates": [
+                        {
+                            "question": "Q?",
+                            "answer": ans,
+                            "etag": "aa" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 2,
+                        }
+                    ],
+                    "threshold_applied": 0.85,
+                },
+            )
+        if op == "delete":
+            return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": True})
+        if op == "delete-bundle":
+            return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": True})
+        if op == "versions":
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "bundle_version": "v2",
+                            "first_seen_at": "2026-02-01T00:00:00Z",
+                            "previous_version": "v1",
+                        }
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        if op == "diff":
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "question": "Q?",
+                    "from": {
+                        "bundle_version": "v1",
+                        "candidate": {
+                            "question": "Q?",
+                            "answer": "old",
+                            "etag": "11" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        },
+                        "answer_digest": "d1",
+                    },
+                    "to": {
+                        "bundle_version": "v2",
+                        "candidate": {
+                            "question": "Q?",
+                            "answer": "new",
+                            "etag": "22" * 32,
+                            "probability": 0.98,
+                            "matched_by": "meaning",
+                            "revision": 2,
+                        },
+                        "answer_digest": "d2",
+                    },
+                    "answer_changed": True,
+                    "threshold": 0.85,
+                },
+            )
+        if op == "entries":
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "items": [
+                        {
+                            "id": "01960000-0000-7000-8000-000000000099",
+                            "bundle_id": "b1",
+                            "bundle_version": "v1",
+                            "question": "Q?",
+                            "answer": "A",
+                            "answer_bytes": 1,
+                            "etag": "aa" * 32,
+                            "revision": 3,
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z",
+                            "expires_at": None,
+                        }
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        if op == "bundles":
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "bundle_id": "b1",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "version_count": 2,
+                            "entry_count": 4,
+                        }
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        return httpx2.Response(404)
+
+    return handler
+
+
+def test_should_support_all_nine_plumbing_endpoints_sync() -> None:
+    captured: list[tuple[str, str, dict[str, Any] | None]] = []
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(_make_plumbing_handler(captured)),
+    ) as client:
+        assert client.endpoint == "http://localhost:8080"
+        assert not hasattr(client, "last_server_timing")
+
+        regions = client.list_regions()
+        assert regions == RegionsResult(
+            global_endpoint="https://api.semcache.io",
+            regions=(
+                RegionInfo(
+                    id="us-east-1",
+                    label="US East (Virginia)",
+                    short_label="US East",
+                    endpoint="https://us-east-1.api.semcache.io",
+                    accepts_new_caches=True,
+                ),
+                RegionInfo(
+                    id="eu-central-1",
+                    label="EU Central (Frankfurt)",
+                    short_label="EU Central",
+                    endpoint="https://eu-central-1.api.semcache.io",
+                    accepts_new_caches=False,
+                ),
+            ),
+        )
+
+        set_res = client.set(
+            CACHE_ID, bundle_id="b1", bundle_version="v1", question="Q?", answer="A"
+        )
+        assert set_res.stored is True
+        assert set_res.revision == 1
+
+        get_res = client.get(
+            CACHE_ID, bundle_id="b1", bundle_version="v1", question="Q?", consistent=True
+        )
+        assert get_res.candidates[0].answer == "A"
+        assert get_res.candidates[0].revision == 2
+
+        assert client.delete(CACHE_ID, bundle_id="b1", bundle_version="v1", question="Q?") is True
+        assert client.delete_bundle(CACHE_ID, bundle_id="b1") is True
+
+        diff_res = client.diff(
+            CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
+        )
+        assert diff_res.answer_changed is True
+        assert diff_res.to_side.candidate is not None
+        assert diff_res.to_side.candidate.matched_by == "meaning"
+
+        entries = client.list_entries(
+            CACHE_ID,
+            bundle_id="b1",
+            bundle_version="v1",
+            match="*Q*",
+            include_answers=True,
+            all_versions=True,
+            limit=10,
+            cursor="c0",
+            consistent=True,
+        )
+        assert len(entries.items) == 1
+        assert entries.items[0].revision == 3
+
+        bundles = client.list_bundles(CACHE_ID, match="b*", limit=10, cursor="c0", consistent=True)
+        assert bundles.items[0].entry_count == 4
+
+        versions = client.bundle_versions(CACHE_ID, bundle_id="b1", limit=10, cursor="c0")
+        assert versions.items[0].bundle_version == "v2"
+        assert versions.items[0].previous_version == "v1"
+
+    methods_and_paths = [(m, p) for m, p, _ in captured]
+    assert methods_and_paths == [
+        ("GET", "/v1/regions"),
+        ("POST", f"/v1/caches/{CACHE_ID}/set"),
+        ("POST", f"/v1/caches/{CACHE_ID}/get"),
+        ("POST", f"/v1/caches/{CACHE_ID}/delete"),
+        ("POST", f"/v1/caches/{CACHE_ID}/delete-bundle"),
+        ("POST", f"/v1/caches/{CACHE_ID}/diff"),
+        ("POST", f"/v1/caches/{CACHE_ID}/entries"),
+        ("POST", f"/v1/caches/{CACHE_ID}/bundles"),
+        ("POST", f"/v1/caches/{CACHE_ID}/versions"),
+    ]
+
+
+async def test_should_support_all_nine_plumbing_endpoints_async() -> None:
+    captured: list[tuple[str, str, dict[str, Any] | None]] = []
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(_make_plumbing_handler(captured)),
+    ) as client:
+        assert client.endpoint == "http://localhost:8080"
+        assert not hasattr(client, "last_server_timing")
+
+        regions = await client.list_regions()
+        assert regions.global_endpoint == "https://api.semcache.io"
+        assert len(regions.regions) == 2
+
+        set_res = await client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A")
+        assert set_res.stored is True
+        get_res = await client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert get_res.candidates[0].answer == "A"
+        assert await client.delete(CACHE_ID, bundle_id="b1", question="Q?") is True
+        assert await client.delete_bundle(CACHE_ID, bundle_id="b1") is True
+        assert (
+            await client.diff(
+                CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
+            )
+        ).answer_changed is True
+        assert len((await client.list_entries(CACHE_ID, include_answers=True)).items) == 1
+        assert len((await client.list_bundles(CACHE_ID)).items) == 1
+        assert len((await client.bundle_versions(CACHE_ID, bundle_id="b1")).items) == 1
+
+    assert len(captured) == 9
+    assert captured[0] == ("GET", "/v1/regions", None)
+
+
+def test_should_validate_set_options_client_side_without_network_calls() -> None:
+    calls = 0
+
+    def fail_transport(_req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("network must not be called when client-side validation fails")
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(fail_transport),
+    ) as client:
+        # expire_in_seconds <= 0 or bool
+        for bad_ttl in (0, -1, -3600, True, False):
+            with pytest.raises(ValueError, match="expire_in_seconds"):
+                client.set(
+                    CACHE_ID,
+                    bundle_id="b1",
+                    question="Q?",
+                    answer="A",
+                    expire_in_seconds=bad_ttl,  # type: ignore[arg-type]
+                )
+
+        # expire_in_seconds and expire_at mutually exclusive
+        with pytest.raises(ValueError, match="not both"):
+            client.set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                answer="A",
+                expire_in_seconds=60,
+                expire_at=datetime(2027, 1, 1, tzinfo=UTC),
+            )
+
+        # only_if_new / if_match / if_revision mutually exclusive
+        with pytest.raises(ValueError, match="at most one"):
+            client.set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                answer="A",
+                only_if_new=True,
+                if_match="aa" * 32,
+            )
+        with pytest.raises(ValueError, match="at most one"):
+            client.set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                answer="A",
+                only_if_new=True,
+                if_revision=1,
+            )
+        with pytest.raises(ValueError, match="at most one"):
+            client.set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                answer="A",
+                if_match="aa" * 32,
+                if_revision=1,
+            )
+
+        # if_revision < 1 or bool
+        for bad_rev in (0, -2, True, False):
+            with pytest.raises(ValueError, match="if_revision"):
+                client.set(
+                    CACHE_ID,
+                    bundle_id="b1",
+                    question="Q?",
+                    answer="A",
+                    if_revision=bad_rev,  # type: ignore[arg-type]
+                )
+
+        # ProducedAnswer validation
+        with pytest.raises(ValueError, match="not both"):
+            ProducedAnswer("A", expire_in_seconds=60, expire_at="2027-01-01T00:00:00Z")
+        with pytest.raises(ValueError, match="expire_in_seconds"):
+            ProducedAnswer("A", expire_in_seconds=0)
+
+        # Pagination & concurrency validation
+        with pytest.raises(ValueError, match="page_size"):
+            client.iter_entries(CACHE_ID, page_size=0)
+        with pytest.raises(ValueError, match="page_size"):
+            client.iter_bundles(CACHE_ID, page_size=-5)
+        with pytest.raises(ValueError, match="page_size"):
+            client.iter_bundle_versions(CACHE_ID, bundle_id="b1", page_size=0)
+        with pytest.raises(ValueError, match="concurrency"):
+            client.delete_bundles(CACHE_ID, ["b1"], concurrency=0)
+
+    assert calls == 0
+
+
+def test_should_retry_transient_errors_and_block_redirects_and_conditional_set() -> None:
+    now = 1_700_000_000.0
+    assert parse_retry_after("3", now) == 3.0
+    assert parse_retry_after("", now) is None
+    assert parse_retry_after("bogus", now) is None
+    future_date = email.utils.formatdate(now + 4, usegmt=True)
+    assert parse_retry_after(future_date, now) == pytest.approx(4.0, abs=1.0)
+    assert parse_retry_after("Wed, 21 Oct 2015 07:28:00") == 0.0
+    assert compute_backoff(1, RetryPolicy(initial_backoff=0.0, max_backoff=0.0), None) == 0.0
+
+    attempts = {
+        "get": 0,
+        "regions": 0,
+        "only_if_new": 0,
+        "if_match": 0,
+        "if_revision": 0,
+        "redirect": 0,
+    }
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        if req.url.path == "/v1/regions":
+            attempts["regions"] += 1
+            if attempts["regions"] == 1:
+                return httpx2.Response(
+                    503,
+                    headers={"content-type": "application/problem+json"},
+                    json={"kind": "unavailable", "detail": "temporary"},
+                )
+            return httpx2.Response(
+                200,
+                json={"global_endpoint": "https://api.semcache.io", "regions": []},
+            )
+
+        body = json.loads(req.content.decode("utf-8"))
+        if req.url.path.endswith("/get"):
+            if body["question"] == "redirect?":
+                attempts["redirect"] += 1
+                return httpx2.Response(
+                    307,
+                    headers={"location": "https://evil.example.com/steal"},
+                )
+            attempts["get"] += 1
+            if attempts["get"] == 1:
+                return httpx2.Response(
+                    429,
+                    headers={"retry-after": "0", "content-type": "application/problem+json"},
+                    json={"kind": "rate_limited", "detail": "slow down", "request_id": "r1"},
+                )
+            if attempts["get"] == 2:
+                return httpx2.Response(
+                    503,
+                    headers={"content-type": "application/problem+json"},
+                    json={"kind": "unavailable", "detail": "restarting"},
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [],
+                    "threshold_applied": 0.85,
+                    "reason": "no_entries",
+                },
+            )
+
+        if req.url.path.endswith("/set"):
+            if body.get("only_if_new"):
+                attempts["only_if_new"] += 1
+            elif body.get("if_match"):
+                attempts["if_match"] += 1
+            elif body.get("if_revision"):
+                attempts["if_revision"] += 1
+            return httpx2.Response(
+                503,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "unavailable", "detail": "ambiguous write"},
+            )
+        return httpx2.Response(404)
+
+    policy = RetryPolicy(max_attempts=3, initial_backoff=0.005, max_backoff=0.02)
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=policy,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        res = client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert res.reason == "no_entries"
+        assert attempts["get"] == 3
+
+        regions = client.list_regions()
+        assert regions.global_endpoint == "https://api.semcache.io"
+        assert attempts["regions"] == 2
+
+        # Redirects must NOT be followed and must NOT be retried.
+        with pytest.raises(SemcacheError) as redir_exc:
+            client.get(CACHE_ID, bundle_id="b1", question="redirect?")
+        assert redir_exc.value.status == 307
+        assert attempts["redirect"] == 1
+
+        # Conditional sets must NEVER be retried.
+        with pytest.raises(SemcacheError) as exc1:
+            client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A", only_if_new=True)
+        assert exc1.value.is_retryable() is True
+        assert attempts["only_if_new"] == 1
+
+        with pytest.raises(SemcacheError):
+            client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A", if_match="aa" * 32)
+        assert attempts["if_match"] == 1
+
+        with pytest.raises(SemcacheError):
+            client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A", if_revision=1)
+        assert attempts["if_revision"] == 1
+
+
+def test_should_expose_error_helper_methods_and_decode_problem_responses() -> None:
+    for kind in ("unavailable", "rate_limited", "deadline_exceeded"):
+        err = SemcacheError(kind=kind, status=503, detail="transient")
+        assert err.is_retryable() is True
+        assert err.is_degradable() is True
+
+    for kind in (
+        "invalid_input",
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "method_not_allowed",
+        "conflict",
+        "payload_too_large",
+        "wrong_region",
+        "internal",
+    ):
+        err = SemcacheError(kind=kind, status=400, detail="non-retryable")
+        assert err.is_retryable() is False
+        assert err.is_degradable() is False
+
+    resp_array = httpx2.Response(
+        400,
+        headers={"content-type": "application/problem+json", "x-request-id": "req-1"},
+        json={
+            "type": "https://semcache.io/problems/invalid_input",
+            "kind": "invalid_input",
+            "detail": "bad fields",
+            "fields": [{"field": "question", "message": "must not be empty"}],
+            "retry_after_ms": 250,
+        },
+    )
+    decoded = decode_error_response(resp_array)
+    assert decoded.fields == {"question": "must not be empty"}
+    assert decoded.retry_after_ms == 250
+    assert decoded.request_id == "req-1"
+    assert "[request_id=req-1]" in str(decoded)
+
+    err_405 = decode_error_response(httpx2.Response(405, text="method not allowed"))
+    assert err_405.kind == "method_not_allowed"
+
+    err_bad_json = decode_error_response(
+        httpx2.Response(502, headers={"content-type": "application/json"}, content=b"{bad")
+    )
+    assert err_bad_json.kind == "unavailable"
+
+
+def test_should_resolve_endpoints_and_handle_421_wrong_region() -> None:
+    assert DEFAULT_ENDPOINT == "https://api.semcache.io"
+    assert regional_endpoint("eu-central-1") == "https://eu-central-1.api.semcache.io"
+
+    with pytest.raises(ValueError, match="invalid endpoint"):
+        validate_endpoint("ftp://bad.local")
+    with pytest.raises(ValueError, match="invalid region"):
+        regional_endpoint("EU_CENTRAL_1")
+    with pytest.raises(ValueError, match="not both"):
+        Client("https://api.semcache.io", "semc_test", region="eu-central-1")
+    with pytest.raises(ValueError, match="call_timeout"):
+        Client("http://localhost:8080", "semc_test", call_timeout=0)
+    with pytest.raises(ValueError, match="get_timeout"):
+        Client("http://localhost:8080", "semc_test", get_timeout=0)
+    with pytest.raises(ValueError, match="max_attempts"):
+        RetryPolicy(max_attempts=0).validate()
+    with pytest.raises(ValueError, match="initial_backoff"):
+        RetryPolicy(initial_backoff=-0.1).validate()
+    with pytest.raises(ValueError, match="max_backoff"):
+        RetryPolicy(initial_backoff=2.0, max_backoff=1.0).validate()
+
+    seen_urls: list[str] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen_urls.append(str(req.url))
+        return httpx2.Response(
+            421,
+            headers={"content-type": "application/problem+json"},
+            json={
+                "type": "https://semcache.io/problems/wrong_region",
+                "title": "Wrong region",
+                "status": 421,
+                "kind": "wrong_region",
+                "detail": "This cache is hosted in region 'eu-central-1'.",
+                "region": "eu-central-1",
+                "endpoint": "https://eu-central-1.api.semcache.io",
+                "request_id": "req-421",
+            },
+        )
+
+    with Client(
+        region="us-east-1",
+        api_key="semc_test",
+        retry=RetryPolicy(max_attempts=3, initial_backoff=0.0, max_backoff=0.0),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        with pytest.raises(SemcacheError) as exc_info:
+            client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        err = exc_info.value
+        assert err.kind == "wrong_region"
+        assert err.status == 421
+        assert err.region == "eu-central-1"
+        assert err.endpoint == "https://eu-central-1.api.semcache.io"
+        assert err.request_id == "req-421"
+        assert err.is_retryable() is False
+        assert err.is_degradable() is False
+        assert seen_urls == [f"https://us-east-1.api.semcache.io/v1/caches/{CACHE_ID}/get"]
+
+        produced = False
+
+        def produce() -> ProducedAnswer:
+            nonlocal produced
+            produced = True
+            return ProducedAnswer("should not run")
+
+        with pytest.raises(SemcacheError) as gos_exc:
+            client.get_or_set(CACHE_ID, bundle_id="b1", question="Q?", produce=produce)
+        assert gos_exc.value.kind == "wrong_region"
+        assert produced is False
+
+
+async def test_should_handle_get_or_set_matrix_async_and_sync() -> None:
+    mode = "hit"
+    set_payloads: list[dict[str, Any]] = []
+    set_fail = False
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if req.url.path.endswith("/set"):
+            set_payloads.append(body)
+            if set_fail:
+                return httpx2.Response(
+                    500,
+                    headers={"content-type": "application/problem+json"},
+                    json={
+                        "kind": "internal",
+                        "detail": "write failed",
+                        "request_id": "req-set-500",
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "ee" * 32, "revision": 4},
+            )
+        if mode == "timeout":
+            raise httpx2.ReadTimeout("timed out")
+        if mode == "unauth":
+            return httpx2.Response(
+                401,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "unauthorized", "detail": "bad api key"},
+            )
+        if mode == "miss":
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [],
+                    "threshold_applied": 0.85,
+                    "reason": "no_match",
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "cache_id": CACHE_ID,
+                "encrypted": False,
+                "candidates": [
+                    {
+                        "question": "Q?",
+                        "answer": "cached-hit",
+                        "etag": "cc" * 32,
+                        "probability": 0.97,
+                        "matched_by": "meaning",
+                        "revision": 7,
+                    }
+                ],
+                "threshold_applied": 0.85,
+            },
+        )
+
+    # Sync verification
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        get_timeout=0.05,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        hit = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: (_ for _ in ()).throw(AssertionError("must not call produce")),
+        )
+        assert isinstance(hit, GetOrSetHit)
+        assert hit.answer == "cached-hit"
+        assert hit.revision == 7
+
+        mode = "timeout"
+        deg = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("fallback-answer"),
+        )
+        assert isinstance(deg, GetOrSetMiss)
+        assert deg.degraded is True
+        assert deg.stored is False
+        assert deg.degrade_error is not None
+        assert deg.degrade_error.kind == "deadline_exceeded"
+        assert deg.store_error is None
+        assert len(set_payloads) == 0
+
+        mode = "miss"
+        exp_dt = datetime(2027, 6, 1, 12, 0, 0, tzinfo=UTC)
+        miss_exp_at = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("fresh-dt", expire_at=exp_dt),
+            default_expire_in_seconds=3600,
+        )
+        assert isinstance(miss_exp_at, GetOrSetMiss)
+        assert miss_exp_at.stored is True
+        assert miss_exp_at.revision == 4
+        assert miss_exp_at.etag == "ee" * 32
+        assert set_payloads[-1]["expire_at"].startswith("2027-06-01T12:00:00")
+        assert "expire_in_seconds" not in set_payloads[-1]
+
+        set_fail = True
+        miss_set_err = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("fresh-unsaved"),
+            default_expire_in_seconds=900,
+        )
+        assert isinstance(miss_set_err, GetOrSetMiss)
+        assert miss_set_err.stored is False
+        assert miss_set_err.degraded is False
+        assert miss_set_err.store_error is not None
+        assert miss_set_err.store_error.kind == "internal"
+        assert miss_set_err.store_error.request_id == "req-set-500"
+        assert set_payloads[-1]["expire_in_seconds"] == 900
+
+        mode = "unauth"
+        with pytest.raises(SemcacheError) as exc_401:
+            client.get_or_set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                produce=lambda: ProducedAnswer("never"),
+            )
+        assert exc_401.value.kind == "unauthorized"
+
+    # Async verification
+    set_fail = False
+    mode = "miss"
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        get_timeout=0.05,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+
+        async def prod_uncacheable() -> ProducedAnswer:
+            return ProducedAnswer("ephemeral", cacheable=False)
+
+        before = len(set_payloads)
+        unc = await aclient.get_or_set(
+            CACHE_ID, bundle_id="b1", question="Q?", produce=prod_uncacheable
+        )
+        assert isinstance(unc, GetOrSetMiss)
+        assert unc.stored is False
+        assert unc.degraded is False
+        assert unc.degrade_error is None
+        assert unc.store_error is None
+        assert len(set_payloads) == before
+
+        set_fail = True
+
+        async def prod_store_fail() -> ProducedAnswer:
+            return ProducedAnswer("async-fresh", expire_in_seconds=120)
+
+        stored_fail = await aclient.get_or_set(
+            CACHE_ID, bundle_id="b1", question="Q?", produce=prod_store_fail
+        )
+        assert isinstance(stored_fail, GetOrSetMiss)
+        assert stored_fail.stored is False
+        assert stored_fail.store_error is not None
+        assert stored_fail.store_error.kind == "internal"
+        assert set_payloads[-1]["expire_in_seconds"] == 120
+
+        mode = "timeout"
+        async_deg = await aclient.get_or_set(
+            CACHE_ID, bundle_id="b1", question="Q?", produce=prod_store_fail
+        )
+        assert isinstance(async_deg, GetOrSetMiss)
+        assert async_deg.degraded is True
+        assert async_deg.degrade_error is not None
+        assert async_deg.degrade_error.kind == "deadline_exceeded"
+
+
+async def test_should_bound_concurrency_and_handle_partial_failures_in_delete_bundles() -> None:
+    # Sync bounded concurrency test
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    seen_sync: list[str] = []
+
+    def sync_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal active, max_active
+        bid = json.loads(req.content.decode("utf-8"))["bundle_id"]
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            seen_sync.append(bid)
+        time.sleep(0.01)
+        with lock:
+            active -= 1
+        if bid == "forbidden-b":
+            return httpx2.Response(
+                403,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "forbidden", "detail": "denied"},
+            )
+        return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": True})
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(sync_handler),
+    ) as client:
+        assert client.delete_bundles(CACHE_ID, []) == {}
+        res = client.delete_bundles(
+            CACHE_ID,
+            ["b1", "b2", "b1", "forbidden-b", "b3", "b4"],
+            concurrency=2,
+        )
+        assert max_active <= 2
+        assert len(seen_sync) == 5  # duplicate "b1" deduplicated
+        assert res["b1"] is True
+        assert res["b4"] is True
+        assert isinstance(res["forbidden-b"], SemcacheError)
+        assert res["forbidden-b"].kind == "forbidden"
+
+    # Async bounded concurrency test
+    async_active = 0
+    async_max_active = 0
+    seen_async: list[str] = []
+
+    async def async_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal async_active, async_max_active
+        bid = json.loads(req.content.decode("utf-8"))["bundle_id"]
+        async_active += 1
+        async_max_active = max(async_max_active, async_active)
+        seen_async.append(bid)
+        await asyncio.sleep(0.01)
+        async_active -= 1
+        if bid == "err-b":
+            return httpx2.Response(
+                403,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "forbidden", "detail": "denied"},
+            )
+        return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": True})
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(async_handler),
+    ) as aclient:
+        assert await aclient.delete_bundles(CACHE_ID, []) == {}
+        ares = await aclient.delete_bundles(
+            CACHE_ID,
+            ["a1", "a2", "a3", "err-b", "a2"],
+            concurrency=2,
+        )
+        assert async_max_active <= 2
+        assert len(seen_async) == 4
+        assert ares["a1"] is True
+        assert isinstance(ares["err-b"], SemcacheError)
+
+
+async def test_should_auto_paginate_and_guard_empty_and_repeated_cursors() -> None:
+    calls = {"entries": 0, "bundles": 0, "versions": 0}
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        cur = body.get("cursor")
+        op = req.url.path.rsplit("/", 1)[-1]
+
+        if op == "entries":
+            calls["entries"] += 1
+            if cur is None:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "cache_id": CACHE_ID,
+                        "encrypted": False,
+                        "items": [
+                            {
+                                "id": "id-1",
+                                "bundle_id": "b1",
+                                "bundle_version": "v1",
+                                "question": "Q1?",
+                                "answer": "A1",
+                                "answer_bytes": 2,
+                                "etag": "11" * 32,
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            }
+                        ],
+                        "next_cursor": "p2",
+                    },
+                )
+            if cur == "p2":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "cache_id": CACHE_ID,
+                        "encrypted": False,
+                        "items": [
+                            {
+                                "id": "id-2",
+                                "bundle_id": "b1",
+                                "bundle_version": "v1",
+                                "question": "Q2?",
+                                "answer": "A2",
+                                "answer_bytes": 2,
+                                "etag": "22" * 32,
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            }
+                        ],
+                        "next_cursor": "p2",  # Repeated cursor must stop pagination!
+                    },
+                )
+            raise AssertionError(f"unexpected cursor {cur}")
+
+        if op == "bundles":
+            calls["bundles"] += 1
+            if cur is None:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "bundle_id": "b1",
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "version_count": 1,
+                                "entry_count": 1,
+                            }
+                        ],
+                        "next_cursor": "",  # Empty cursor must stop pagination!
+                    },
+                )
+            raise AssertionError("must not fetch after empty cursor")
+
+        if op == "versions":
+            calls["versions"] += 1
+            if cur is None:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [
+                            {"bundle_version": "v2", "first_seen_at": "2026-02-01T00:00:00Z"}
+                        ],
+                        "next_cursor": "vcur-1",
+                    },
+                )
+            if cur == "vcur-1":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "items": [
+                            {"bundle_version": "v1", "first_seen_at": "2026-01-01T00:00:00Z"}
+                        ],
+                        "next_cursor": None,
+                    },
+                )
+            raise AssertionError(f"unexpected version cursor {cur}")
+
+        return httpx2.Response(404)
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        # Early break must be lazy (only 1 page fetched).
+        for entry in client.iter_entries(CACHE_ID, page_size=1):
+            assert entry.id == "id-1"
+            break
+        assert calls["entries"] == 1
+
+        # Full iteration stops safely on repeated cursor "p2".
+        calls["entries"] = 0
+        all_entries = list(client.iter_entries(CACHE_ID, page_size=1))
+        assert [e.id for e in all_entries] == ["id-1", "id-2"]
+        assert calls["entries"] == 2
+
+        # Empty cursor stops after page 1.
+        all_bundles = list(client.iter_bundles(CACHE_ID, page_size=1))
+        assert [b.bundle_id for b in all_bundles] == ["b1"]
+        assert calls["bundles"] == 1
+
+        # Two-page versions iteration.
+        all_versions = list(client.iter_bundle_versions(CACHE_ID, bundle_id="b1", page_size=1))
+        assert [v.bundle_version for v in all_versions] == ["v2", "v1"]
+        assert calls["versions"] == 2
+
+    # Async equivalents
+    calls = {"entries": 0, "bundles": 0, "versions": 0}
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        a_entries = [e.id async for e in aclient.iter_entries(CACHE_ID, page_size=1)]
+        assert a_entries == ["id-1", "id-2"]
+        assert calls["entries"] == 2
+
+        a_bundles = [b.bundle_id async for b in aclient.iter_bundles(CACHE_ID, page_size=1)]
+        assert a_bundles == ["b1"]
+        assert calls["bundles"] == 1
+
+        a_versions = [
+            v.bundle_version
+            async for v in aclient.iter_bundle_versions(CACHE_ID, bundle_id="b1", page_size=1)
+        ]
+        assert a_versions == ["v2", "v1"]
+        assert calls["versions"] == 2
+
+
+async def test_should_handle_async_retries_421_wrong_region_and_no_redirects() -> None:
+    attempts = {"get": 0, "redirect": 0}
+    seen_urls: list[str] = []
+
+    async def handler(req: httpx2.Request) -> httpx2.Response:
+        seen_urls.append(str(req.url))
+        body = json.loads(req.content.decode("utf-8"))
+        q = body["question"]
+        if q == "wrong-region?":
+            return httpx2.Response(
+                421,
+                headers={"content-type": "application/problem+json"},
+                json={
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Wrong region",
+                    "region": "eu-central-1",
+                    "endpoint": "https://eu-central-1.api.semcache.io",
+                },
+            )
+        if q == "redirect?":
+            attempts["redirect"] += 1
+            return httpx2.Response(302, headers={"location": "https://evil.example.com"})
+        if q == "huge-retry-after?":
+            return httpx2.Response(
+                429,
+                headers={"retry-after": "60", "content-type": "application/problem+json"},
+                json={"kind": "rate_limited", "detail": "wait a minute"},
+            )
+        attempts["get"] += 1
+        if attempts["get"] == 1:
+            raise httpx2.ConnectError("transient")
+        if attempts["get"] == 2:
+            return httpx2.Response(
+                503,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "unavailable", "detail": "restarting"},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "cache_id": CACHE_ID,
+                "encrypted": False,
+                "candidates": [],
+                "threshold_applied": 0.85,
+                "reason": "no_entries",
+            },
+        )
+
+    with pytest.raises(ValueError, match="call_timeout"):
+        AsyncClient("http://localhost:8080", "semc_test", call_timeout=0)
+    with pytest.raises(ValueError, match="get_timeout"):
+        AsyncClient("http://localhost:8080", "semc_test", get_timeout=0)
+
+    async with AsyncClient(
+        region="us-east-1",
+        api_key="semc_test",
+        call_timeout=0.5,
+        retry=RetryPolicy(max_attempts=3, initial_backoff=0.002, max_backoff=0.005),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        res = await client.get(CACHE_ID, bundle_id="b1", question="ok?")
+        assert res.reason == "no_entries"
+        assert attempts["get"] == 3
+
+        with pytest.raises(SemcacheError) as exc_421:
+            await client.get(CACHE_ID, bundle_id="b1", question="wrong-region?")
+        assert exc_421.value.kind == "wrong_region"
+        assert exc_421.value.endpoint == "https://eu-central-1.api.semcache.io"
+
+        with pytest.raises(SemcacheError) as exc_redir:
+            await client.get(CACHE_ID, bundle_id="b1", question="redirect?")
+        assert exc_redir.value.status == 302
+        assert attempts["redirect"] == 1
+
+        # Retry-After exceeding remaining deadline raises immediately instead of sleeping.
+        started = time.monotonic()
+        with pytest.raises(SemcacheError) as exc_429:
+            await client.get(CACHE_ID, bundle_id="b1", question="huge-retry-after?")
+        elapsed = time.monotonic() - started
+        assert exc_429.value.kind == "rate_limited"
+        assert elapsed < 0.25
+
+
+def test_should_bind_omitted_bundle_version_to_default_and_handle_corrupt_responses() -> None:
+    ring = Keyring(current=Keyring.generate_key())
+    stored_wire: dict[str, Any] = {}
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        op = req.url.path.rsplit("/", 1)[-1]
+        body = json.loads(req.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if op == "set":
+            stored_wire["answer"] = body["answer"]
+            return httpx2.Response(
+                200, json={"cache_id": CACHE_ID, "stored": True, "etag": "aa" * 32, "revision": 1}
+            )
+        if op == "get":
+            if body["question"] == "bad-json?":
+                return httpx2.Response(200, content=b"{corrupt", headers={"x-request-id": "r-bad"})
+            if body["question"] == "array-json?":
+                return httpx2.Response(200, json=[1, 2, 3], headers={"x-request-id": "r-arr"})
+            if body["question"] == "undecryptable?":
+                return httpx2.Response(
+                    200,
+                    json={
+                        "cache_id": CACHE_ID,
+                        "encrypted": True,
+                        "candidates": [
+                            {
+                                "question": "undecryptable?",
+                                "answer": "!!!not-valid-base64!!!",
+                                "etag": "aa" * 32,
+                                "probability": 1.0,
+                                "matched_by": "exact_text",
+                            }
+                        ],
+                        "threshold_applied": 0.85,
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": True,
+                    "candidates": [
+                        {
+                            "question": "Secret?",
+                            "answer": stored_wire["answer"],
+                            "etag": "aa" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        }
+                    ],
+                    "threshold_applied": 0.85,
+                },
+            )
+        return httpx2.Response(404)
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        client.set(CACHE_ID, bundle_id="b1", question="Secret?", answer="hidden")
+        assert "bundle_version" not in seen_bodies[-1]
+
+        # Readable both with omitted bundle_version and explicit DEFAULT_BUNDLE_VERSION.
+        g1 = client.get(CACHE_ID, bundle_id="b1", question="Secret?")
+        assert "bundle_version" not in seen_bodies[-1]
+        assert g1.candidates[0].answer == "hidden"
+
+        g2 = client.get(
+            CACHE_ID,
+            bundle_id="b1",
+            bundle_version=DEFAULT_BUNDLE_VERSION,
+            question="Secret?",
+        )
+        assert g2.candidates[0].answer == "hidden"
+
+        # Undecryptable candidate is safely dropped.
+        g3 = client.get(CACHE_ID, bundle_id="b1", question="undecryptable?")
+        assert g3.candidates == ()
+
+        # Corrupt 200 JSON raises SemcacheError cleanly.
+        with pytest.raises(SemcacheError) as bad_json_exc:
+            client.get(CACHE_ID, bundle_id="b1", question="bad-json?")
+        assert bad_json_exc.value.kind == "internal"
+        assert bad_json_exc.value.request_id == "r-bad"
+
+        with pytest.raises(SemcacheError) as arr_json_exc:
+            client.get(CACHE_ID, bundle_id="b1", question="array-json?")
+        assert arr_json_exc.value.kind == "internal"
+        assert arr_json_exc.value.request_id == "r-arr"
+
+
+def test_should_guard_cursor_cycles_and_empty_starting_cursor() -> None:
+    calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(req.content.decode("utf-8"))
+        cur = body.get("cursor")
+        if cur is None:
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "bundle_id": "b1",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "version_count": 1,
+                            "entry_count": 1,
+                        }
+                    ],
+                    "next_cursor": "c1",
+                },
+            )
+        if cur == "c1":
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "bundle_id": "b2",
+                            "created_at": "2026-01-02T00:00:00Z",
+                            "version_count": 1,
+                            "entry_count": 1,
+                        }
+                    ],
+                    "next_cursor": "c2",
+                },
+            )
+        if cur == "c2":
+            return httpx2.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "bundle_id": "b3",
+                            "created_at": "2026-01-03T00:00:00Z",
+                            "version_count": 1,
+                            "entry_count": 1,
+                        }
+                    ],
+                    "next_cursor": "c1",  # Cycle back to c1 must terminate!
+                },
+            )
+        raise AssertionError(f"unexpected cursor {cur}")
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        assert list(client.iter_bundles(CACHE_ID, cursor="")) == []
+        assert calls == 0
+
+        items = [b.bundle_id for b in client.iter_bundles(CACHE_ID)]
+        assert items == ["b1", "b2", "b3"]
+        assert calls == 3

@@ -1,0 +1,1154 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Any, Literal
+
+import httpx2
+
+from semcache_sdk._http import (
+    build_delete_payload,
+    build_get_payload,
+    build_list_bundles_payload,
+    build_list_entries_payload,
+    build_set_payload,
+    compute_backoff,
+    decode_diff_response,
+    decode_error_response,
+    decode_get_response,
+    decode_json_object,
+    decode_list_bundles_response,
+    decode_list_entries_response,
+    decode_regions_response,
+    decode_set_response,
+    decode_versions_response,
+    map_transport_error,
+    normalize_cache_id,
+    paginate_async,
+    paginate_sync,
+    resolve_endpoint,
+    validate_concurrency,
+    validate_page_size,
+)
+from semcache_sdk.crypto import Keyring
+from semcache_sdk.handles import AsyncCacheHandle, CacheHandle
+from semcache_sdk.models import (
+    BundleSummaryRecord,
+    BundleVersionRecord,
+    BundleVersionsPage,
+    DiffResult,
+    EntryRecord,
+    GetOrSetHit,
+    GetOrSetMiss,
+    GetOrSetOutcome,
+    GetResult,
+    ListBundlesPage,
+    ListEntriesResult,
+    ProducedAnswer,
+    RegionsResult,
+    RetryPolicy,
+    SemcacheError,
+    SetResult,
+    resolve_expiry,
+    validate_positive_seconds,
+)
+
+logger = logging.getLogger("semcache_sdk")
+
+
+def _default_headers(api_key: str | None) -> dict[str, str]:
+    headers = {"accept": "application/json"}
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+class Client:
+    """Synchronous Semcache Python client with optional client-side AES-256-GCM encryption."""
+
+    def __init__(
+        self,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+        *,
+        region: str | None = None,
+        keyring: Keyring | None = None,
+        call_timeout: float = 10.0,
+        get_timeout: float = 1.5,
+        retry: RetryPolicy | None = None,
+        transport: httpx2.BaseTransport | None = None,
+    ) -> None:
+        base_url, is_loopback = resolve_endpoint(endpoint, region)
+        if call_timeout <= 0:
+            raise ValueError("call_timeout must be > 0")
+        if get_timeout <= 0:
+            raise ValueError("get_timeout must be > 0")
+        policy = RetryPolicy() if retry is None else retry
+        policy.validate()
+
+        self._base_url = base_url
+        self._keyring = keyring
+        self._call_timeout = call_timeout
+        self._get_timeout = get_timeout
+        self._retry = policy
+        self._http = httpx2.Client(
+            base_url=base_url,
+            headers=_default_headers(api_key),
+            timeout=call_timeout,
+            follow_redirects=False,
+            trust_env=not is_loopback,
+            transport=transport,
+        )
+
+    @property
+    def endpoint(self) -> str:
+        return self._base_url
+
+    @property
+    def keyring(self) -> Keyring | None:
+        return self._keyring
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def cache(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        keyring: Keyring | None = None,
+        default_expire_in_seconds: int | None = None,
+    ) -> CacheHandle:
+        """Return a scoped handle bound to `cache_id`."""
+        return CacheHandle(
+            self,
+            cache_id,
+            keyring=keyring,
+            default_expire_in_seconds=default_expire_in_seconds,
+        )
+
+    def _request_json(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        retryable: bool,
+        timeout: float,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        max_attempts = self._retry.max_attempts if retryable else 1
+
+        for attempt in range(1, max_attempts + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SemcacheError(
+                    kind="deadline_exceeded",
+                    status=504,
+                    detail="request deadline exceeded",
+                )
+            try:
+                if method == "GET":
+                    resp = self._http.get(path, timeout=remaining)
+                else:
+                    resp = self._http.post(path, json=payload, timeout=remaining)
+            except Exception as exc:
+                err = map_transport_error(exc)
+            else:
+                if 200 <= resp.status_code < 300:
+                    return decode_json_object(resp)
+                err = decode_error_response(resp)
+
+            if attempt >= max_attempts or not err.is_retryable():
+                raise err
+
+            ra_s = (err.retry_after_ms / 1000.0) if err.retry_after_ms is not None else None
+            wait = compute_backoff(attempt, self._retry, ra_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or wait >= remaining:
+                raise err
+            if wait > 0:
+                time.sleep(wait)
+
+        raise SemcacheError(kind="internal", status=500, detail="retry loop exhausted")
+
+    def list_regions(self) -> RegionsResult:
+        """List available Semcache deployment regions and their API endpoints."""
+        data = self._request_json(
+            "GET",
+            "/v1/regions",
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_regions_response(data)
+
+    def get(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        bundle_version: str | None = None,
+        k: int | None = 1,
+        threshold: float | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+        _timeout: float | None = None,
+    ) -> GetResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload = build_get_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            question=question,
+            k=k,
+            threshold=threshold,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/get",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout if _timeout is None else _timeout,
+        )
+        return decode_get_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+        )
+
+    def set(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        answer: str,
+        bundle_version: str | None = None,
+        only_if_new: bool = False,
+        if_match: str | None = None,
+        if_revision: int | None = None,
+        expire_in_seconds: int | None = None,
+        expire_at: datetime | str | None = None,
+        keyring: Keyring | None = None,
+    ) -> SetResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload, retryable = build_set_payload(
+            cache_id=cid,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            question=question,
+            answer=answer,
+            keyring=effective_keyring,
+            only_if_new=only_if_new,
+            if_match=if_match,
+            if_revision=if_revision,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/set",
+            payload,
+            retryable=retryable,
+            timeout=self._call_timeout,
+        )
+        return decode_set_response(data)
+
+    def delete(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        bundle_version: str | None = None,
+    ) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete",
+            build_delete_payload(
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+            ),
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return bool(data["deleted"])
+
+    def delete_bundle(self, cache_id: str | uuid.UUID, *, bundle_id: str) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete-bundle",
+            {"bundle_id": bundle_id},
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return bool(data["deleted"])
+
+    def delete_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        bundle_ids: Sequence[str],
+        *,
+        concurrency: int = 8,
+    ) -> dict[str, bool | SemcacheError]:
+        workers = validate_concurrency(concurrency)
+        cid = normalize_cache_id(cache_id)
+        unique_ids = list(dict.fromkeys(bundle_ids))
+        if not unique_ids:
+            return {}
+
+        def _one(bid: str) -> tuple[str, bool | SemcacheError]:
+            try:
+                return bid, self.delete_bundle(cid, bundle_id=bid)
+            except SemcacheError as err:
+                return bid, err
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(unique_ids))) as pool:
+            return dict(pool.map(_one, unique_ids))
+
+    def bundle_versions(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        limit: int | None = 50,
+        cursor: str | None = None,
+    ) -> BundleVersionsPage:
+        cid = normalize_cache_id(cache_id)
+        payload: dict[str, Any] = {"bundle_id": bundle_id}
+        if limit is not None:
+            payload["limit"] = limit
+        if cursor is not None:
+            payload["cursor"] = cursor
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/versions",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_versions_response(data)
+
+    def iter_bundle_versions(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        page_size: int | None = None,
+        cursor: str | None = None,
+    ) -> Iterator[BundleVersionRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        def _fetch(cur: str | None) -> tuple[tuple[BundleVersionRecord, ...], str | None]:
+            page = self.bundle_versions(cid, bundle_id=bundle_id, limit=limit, cursor=cur)
+            return page.items, page.next_cursor
+
+        return paginate_sync(_fetch, cursor=cursor)
+
+    def list_entries(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str | None = None,
+        bundle_version: str | None = None,
+        match: str | None = None,
+        include_answers: bool = False,
+        all_versions: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+    ) -> ListEntriesResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload = build_list_entries_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            match=match,
+            include_answers=include_answers,
+            all_versions=all_versions,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/entries",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
+
+    def iter_entries(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str | None = None,
+        bundle_version: str | None = None,
+        match: str | None = None,
+        include_answers: bool = False,
+        all_versions: bool = False,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+    ) -> Iterator[EntryRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        def _fetch(cur: str | None) -> tuple[tuple[EntryRecord, ...], str | None]:
+            page = self.list_entries(
+                cid,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                match=match,
+                include_answers=include_answers,
+                all_versions=all_versions,
+                limit=limit,
+                cursor=cur,
+                consistent=consistent,
+                keyring=keyring,
+            )
+            return page.items, page.next_cursor
+
+        return paginate_sync(_fetch, cursor=cursor)
+
+    def list_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> ListBundlesPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_list_bundles_payload(
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/bundles",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_list_bundles_response(data)
+
+    def iter_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> Iterator[BundleSummaryRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        def _fetch(cur: str | None) -> tuple[tuple[BundleSummaryRecord, ...], str | None]:
+            page = self.list_bundles(
+                cid,
+                match=match,
+                limit=limit,
+                cursor=cur,
+                consistent=consistent,
+            )
+            return page.items, page.next_cursor
+
+        return paginate_sync(_fetch, cursor=cursor)
+
+    def diff(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        question: str,
+        threshold: float | None = None,
+        keyring: Keyring | None = None,
+    ) -> DiffResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload: dict[str, Any] = {
+            "bundle_id": bundle_id,
+            "from_version": from_version,
+            "to_version": to_version,
+            "question": question,
+        }
+        if threshold is not None:
+            payload["threshold"] = threshold
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/diff",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_diff_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+        )
+
+    def get_or_set(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        produce: Callable[[], ProducedAnswer],
+        bundle_version: str | None = None,
+        threshold: float | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+        default_expire_in_seconds: int | None = None,
+    ) -> GetOrSetOutcome:
+        validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
+        degrade_error: SemcacheError | None = None
+        try:
+            res = self.get(
+                cache_id,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+                k=1,
+                threshold=threshold,
+                consistent=consistent,
+                keyring=keyring,
+                _timeout=self._get_timeout,
+            )
+            if res.candidates:
+                best = res.candidates[0]
+                return GetOrSetHit(
+                    answer=best.answer,
+                    matched_question=best.question,
+                    etag=best.etag,
+                    probability=best.probability,
+                    matched_by=best.matched_by,
+                    revision=best.revision,
+                )
+        except SemcacheError as err:
+            if not err.is_degradable():
+                raise
+            logger.warning("get_or_set degrading to produce on cache error: %s", err)
+            degrade_error = err
+
+        produced = produce()
+        if degrade_error is not None or not produced.cacheable:
+            return GetOrSetMiss(
+                answer=produced.answer,
+                stored=False,
+                degraded=degrade_error is not None,
+                degrade_error=degrade_error,
+            )
+
+        expire_in_seconds, expire_at = resolve_expiry(
+            produced.expire_in_seconds,
+            produced.expire_at,
+            default_expire_in_seconds,
+        )
+        stored = False
+        revision: int | None = None
+        etag: str | None = None
+        store_error: SemcacheError | None = None
+        try:
+            set_res = self.set(
+                cache_id,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+                answer=produced.answer,
+                expire_in_seconds=expire_in_seconds,
+                expire_at=expire_at,
+                keyring=keyring,
+            )
+            stored = set_res.stored
+            revision = set_res.revision
+            etag = set_res.etag
+        except SemcacheError as err:
+            logger.warning("get_or_set best-effort set failed: %s", err)
+            store_error = err
+        return GetOrSetMiss(
+            answer=produced.answer,
+            stored=stored,
+            degraded=False,
+            revision=revision,
+            etag=etag,
+            store_error=store_error,
+        )
+
+
+class AsyncClient:
+    """Asynchronous Semcache Python client with optional client-side AES-256-GCM encryption."""
+
+    def __init__(
+        self,
+        endpoint: str | None = None,
+        api_key: str | None = None,
+        *,
+        region: str | None = None,
+        keyring: Keyring | None = None,
+        call_timeout: float = 10.0,
+        get_timeout: float = 1.5,
+        retry: RetryPolicy | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
+    ) -> None:
+        base_url, is_loopback = resolve_endpoint(endpoint, region)
+        if call_timeout <= 0:
+            raise ValueError("call_timeout must be > 0")
+        if get_timeout <= 0:
+            raise ValueError("get_timeout must be > 0")
+        policy = RetryPolicy() if retry is None else retry
+        policy.validate()
+
+        self._base_url = base_url
+        self._keyring = keyring
+        self._call_timeout = call_timeout
+        self._get_timeout = get_timeout
+        self._retry = policy
+        self._http = httpx2.AsyncClient(
+            base_url=base_url,
+            headers=_default_headers(api_key),
+            timeout=call_timeout,
+            follow_redirects=False,
+            trust_env=not is_loopback,
+            transport=transport,
+        )
+
+    @property
+    def endpoint(self) -> str:
+        return self._base_url
+
+    @property
+    def keyring(self) -> Keyring | None:
+        return self._keyring
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    async def __aenter__(self) -> AsyncClient:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.aclose()
+
+    def cache(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        keyring: Keyring | None = None,
+        default_expire_in_seconds: int | None = None,
+    ) -> AsyncCacheHandle:
+        """Return a scoped async handle bound to `cache_id`."""
+        return AsyncCacheHandle(
+            self,
+            cache_id,
+            keyring=keyring,
+            default_expire_in_seconds=default_expire_in_seconds,
+        )
+
+    async def _request_json(
+        self,
+        method: Literal["GET", "POST"],
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        retryable: bool,
+        timeout: float,
+    ) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        max_attempts = self._retry.max_attempts if retryable else 1
+
+        for attempt in range(1, max_attempts + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SemcacheError(
+                    kind="deadline_exceeded",
+                    status=504,
+                    detail="request deadline exceeded",
+                )
+            try:
+                if method == "GET":
+                    resp = await self._http.get(path, timeout=remaining)
+                else:
+                    resp = await self._http.post(path, json=payload, timeout=remaining)
+            except Exception as exc:
+                err = map_transport_error(exc)
+            else:
+                if 200 <= resp.status_code < 300:
+                    return decode_json_object(resp)
+                err = decode_error_response(resp)
+
+            if attempt >= max_attempts or not err.is_retryable():
+                raise err
+
+            ra_s = (err.retry_after_ms / 1000.0) if err.retry_after_ms is not None else None
+            wait = compute_backoff(attempt, self._retry, ra_s)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or wait >= remaining:
+                raise err
+            if wait > 0:
+                await asyncio.sleep(wait)
+
+        raise SemcacheError(kind="internal", status=500, detail="retry loop exhausted")
+
+    async def list_regions(self) -> RegionsResult:
+        """List available Semcache deployment regions and their API endpoints."""
+        data = await self._request_json(
+            "GET",
+            "/v1/regions",
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_regions_response(data)
+
+    async def get(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        bundle_version: str | None = None,
+        k: int | None = 1,
+        threshold: float | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+        _timeout: float | None = None,
+    ) -> GetResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload = build_get_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            question=question,
+            k=k,
+            threshold=threshold,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/get",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout if _timeout is None else _timeout,
+        )
+        return decode_get_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+        )
+
+    async def set(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        answer: str,
+        bundle_version: str | None = None,
+        only_if_new: bool = False,
+        if_match: str | None = None,
+        if_revision: int | None = None,
+        expire_in_seconds: int | None = None,
+        expire_at: datetime | str | None = None,
+        keyring: Keyring | None = None,
+    ) -> SetResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload, retryable = build_set_payload(
+            cache_id=cid,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            question=question,
+            answer=answer,
+            keyring=effective_keyring,
+            only_if_new=only_if_new,
+            if_match=if_match,
+            if_revision=if_revision,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/set",
+            payload,
+            retryable=retryable,
+            timeout=self._call_timeout,
+        )
+        return decode_set_response(data)
+
+    async def delete(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        bundle_version: str | None = None,
+    ) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete",
+            build_delete_payload(
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+            ),
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return bool(data["deleted"])
+
+    async def delete_bundle(self, cache_id: str | uuid.UUID, *, bundle_id: str) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete-bundle",
+            {"bundle_id": bundle_id},
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return bool(data["deleted"])
+
+    async def delete_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        bundle_ids: Sequence[str],
+        *,
+        concurrency: int = 8,
+    ) -> dict[str, bool | SemcacheError]:
+        workers = validate_concurrency(concurrency)
+        cid = normalize_cache_id(cache_id)
+        unique_ids = list(dict.fromkeys(bundle_ids))
+        if not unique_ids:
+            return {}
+        sem = asyncio.Semaphore(min(workers, len(unique_ids)))
+
+        async def _one(bid: str) -> tuple[str, bool | SemcacheError]:
+            async with sem:
+                try:
+                    return bid, await self.delete_bundle(cid, bundle_id=bid)
+                except SemcacheError as err:
+                    return bid, err
+
+        pairs = await asyncio.gather(*(_one(b) for b in unique_ids))
+        return dict(pairs)
+
+    async def bundle_versions(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        limit: int | None = 50,
+        cursor: str | None = None,
+    ) -> BundleVersionsPage:
+        cid = normalize_cache_id(cache_id)
+        payload: dict[str, Any] = {"bundle_id": bundle_id}
+        if limit is not None:
+            payload["limit"] = limit
+        if cursor is not None:
+            payload["cursor"] = cursor
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/versions",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_versions_response(data)
+
+    def iter_bundle_versions(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        page_size: int | None = None,
+        cursor: str | None = None,
+    ) -> AsyncIterator[BundleVersionRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        async def _fetch(cur: str | None) -> tuple[tuple[BundleVersionRecord, ...], str | None]:
+            page = await self.bundle_versions(cid, bundle_id=bundle_id, limit=limit, cursor=cur)
+            return page.items, page.next_cursor
+
+        return paginate_async(_fetch, cursor=cursor)
+
+    async def list_entries(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str | None = None,
+        bundle_version: str | None = None,
+        match: str | None = None,
+        include_answers: bool = False,
+        all_versions: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+    ) -> ListEntriesResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload = build_list_entries_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            match=match,
+            include_answers=include_answers,
+            all_versions=all_versions,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/entries",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
+
+    def iter_entries(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str | None = None,
+        bundle_version: str | None = None,
+        match: str | None = None,
+        include_answers: bool = False,
+        all_versions: bool = False,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+    ) -> AsyncIterator[EntryRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        async def _fetch(cur: str | None) -> tuple[tuple[EntryRecord, ...], str | None]:
+            page = await self.list_entries(
+                cid,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                match=match,
+                include_answers=include_answers,
+                all_versions=all_versions,
+                limit=limit,
+                cursor=cur,
+                consistent=consistent,
+                keyring=keyring,
+            )
+            return page.items, page.next_cursor
+
+        return paginate_async(_fetch, cursor=cursor)
+
+    async def list_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> ListBundlesPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_list_bundles_payload(
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/bundles",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_list_bundles_response(data)
+
+    def iter_bundles(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> AsyncIterator[BundleSummaryRecord]:
+        cid = normalize_cache_id(cache_id)
+        validate_page_size(page_size)
+        limit = 50 if page_size is None else page_size
+
+        async def _fetch(cur: str | None) -> tuple[tuple[BundleSummaryRecord, ...], str | None]:
+            page = await self.list_bundles(
+                cid,
+                match=match,
+                limit=limit,
+                cursor=cur,
+                consistent=consistent,
+            )
+            return page.items, page.next_cursor
+
+        return paginate_async(_fetch, cursor=cursor)
+
+    async def diff(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        question: str,
+        threshold: float | None = None,
+        keyring: Keyring | None = None,
+    ) -> DiffResult:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if keyring is None else keyring
+        payload: dict[str, Any] = {
+            "bundle_id": bundle_id,
+            "from_version": from_version,
+            "to_version": to_version,
+            "question": question,
+        }
+        if threshold is not None:
+            payload["threshold"] = threshold
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/diff",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+        )
+        return decode_diff_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+        )
+
+    async def get_or_set(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        question: str,
+        produce: Callable[[], Awaitable[ProducedAnswer]],
+        bundle_version: str | None = None,
+        threshold: float | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None = None,
+        default_expire_in_seconds: int | None = None,
+    ) -> GetOrSetOutcome:
+        validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
+        degrade_error: SemcacheError | None = None
+        try:
+            res = await self.get(
+                cache_id,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+                k=1,
+                threshold=threshold,
+                consistent=consistent,
+                keyring=keyring,
+                _timeout=self._get_timeout,
+            )
+            if res.candidates:
+                best = res.candidates[0]
+                return GetOrSetHit(
+                    answer=best.answer,
+                    matched_question=best.question,
+                    etag=best.etag,
+                    probability=best.probability,
+                    matched_by=best.matched_by,
+                    revision=best.revision,
+                )
+        except SemcacheError as err:
+            if not err.is_degradable():
+                raise
+            logger.warning("get_or_set degrading to produce on cache error: %s", err)
+            degrade_error = err
+
+        produced = await produce()
+        if degrade_error is not None or not produced.cacheable:
+            return GetOrSetMiss(
+                answer=produced.answer,
+                stored=False,
+                degraded=degrade_error is not None,
+                degrade_error=degrade_error,
+            )
+
+        expire_in_seconds, expire_at = resolve_expiry(
+            produced.expire_in_seconds,
+            produced.expire_at,
+            default_expire_in_seconds,
+        )
+        stored = False
+        revision: int | None = None
+        etag: str | None = None
+        store_error: SemcacheError | None = None
+        try:
+            set_res = await self.set(
+                cache_id,
+                bundle_id=bundle_id,
+                bundle_version=bundle_version,
+                question=question,
+                answer=produced.answer,
+                expire_in_seconds=expire_in_seconds,
+                expire_at=expire_at,
+                keyring=keyring,
+            )
+            stored = set_res.stored
+            revision = set_res.revision
+            etag = set_res.etag
+        except SemcacheError as err:
+            logger.warning("get_or_set best-effort set failed: %s", err)
+            store_error = err
+        return GetOrSetMiss(
+            answer=produced.answer,
+            stored=stored,
+            degraded=False,
+            revision=revision,
+            etag=etag,
+            store_error=store_error,
+        )
