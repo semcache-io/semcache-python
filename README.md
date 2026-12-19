@@ -1,5 +1,10 @@
 # semcache-sdk
 
+[![CI](https://github.com/semcache-io/semcache-python/actions/workflows/ci.yml/badge.svg)](https://github.com/semcache-io/semcache-python/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/semcache-sdk.svg)](https://pypi.org/project/semcache-sdk/)
+[![Python 3.11+](https://img.shields.io/pypi/pyversions/semcache-sdk.svg)](https://pypi.org/project/semcache-sdk/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Official Python SDK for [Semcache](https://semcache.io) — semantic and exact caching for LLM, RAG, and AI agent responses, with versioned knowledge bundles and optional client-side AES-256-GCM encryption.
 
 - **Python 3.11+** with strict PEP 561 typing (`py.typed`)
@@ -18,6 +23,23 @@ Or with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv add semcache-sdk
+```
+
+## Copyable Prompt for Your AI Coding Agent
+
+Paste this into Claude Code, Cursor, Codex, or your coding agent to integrate `semcache-sdk` cleanly into a Python service:
+
+```text
+Integrate the official Semcache Python SDK (`semcache-sdk`, import `semcache_sdk`) to cache our repetitive LLM/RAG answers:
+
+1. Install `semcache-sdk` (Python 3.11+, typed sync `Client` and async `AsyncClient`).
+2. Read `SEMCACHE_API_KEY` and `SEMCACHE_CACHE_ID` from environment variables (plus optional `SEMCACHE_REGION` or `SEMCACHE_ENCRYPTION_KEY`); never hardcode secrets.
+3. Reuse one `Client` or `AsyncClient` (as a context manager or app-lifetime resource), bind a cache handle via `client.cache(cache_id, default_expire_in_seconds=..., keyring=...)`, and scope document bundles via `cache.bundle(bundle_id, bundle_version)`.
+4. Wrap our LLM call with `bundle.get_or_set(question, produce)` returning `ProducedAnswer(answer=...)` so cache hits return immediately and transient lookup errors fail open to `produce`.
+5. For RAG or document Q&A, compute a deterministic `bundle_version([(name, content), ...])` whenever source documents change instead of overwriting old versions in place.
+6. Return `ProducedAnswer(answer=..., cacheable=False)` for errors, fallback text, or user-private data that must not be shared.
+7. Respect SDK invariants: pass either `region` or `endpoint` (never both), and either `expire_in_seconds` or `expire_at` (never both). Let `unauthorized`, `forbidden`, and `wrong_region` errors surface clearly.
+8. Add tests covering hit, miss + store, `cacheable=False`, and graceful degradation, then run pytest/typechecks.
 ```
 
 ## Quickstart (Porcelain API)
@@ -191,6 +213,16 @@ Additional helpers available on clients and handles:
 - `delete_bundles(cache_id, bundle_ids, concurrency=8)` — bounded-concurrency batch deletion
 - Conditional writes on `set(...)` using `only_if_new=True`, `if_match=etag`, or `if_revision=n` (never retried on transient failures)
 - Custom retry policies via `RetryPolicy(max_attempts=3, initial_backoff=0.1, max_backoff=1.0)`
+
+## Official Semcache Packages
+
+| Package | Registry | Repo |
+|---|---|---|
+| TypeScript SDK (`@semcache/sdk`) | [npm](https://www.npmjs.com/package/@semcache/sdk) | [semcache-io/semcache-typescript](https://github.com/semcache-io/semcache-typescript) |
+| Python SDK (`semcache-sdk`) | [PyPI](https://pypi.org/project/semcache-sdk/) | [semcache-io/semcache-python](https://github.com/semcache-io/semcache-python) |
+| Rust SDK (`semcache-sdk`) | [crates.io](https://crates.io/crates/semcache-sdk) | [semcache-io/semcache-rust](https://github.com/semcache-io/semcache-rust) |
+| Go SDK (`semcache-go`) | [pkg.go.dev](https://pkg.go.dev/github.com/semcache-io/semcache-go) | [semcache-io/semcache-go](https://github.com/semcache-io/semcache-go) |
+| MCP Server (`@semcache/mcp`) | [npm](https://www.npmjs.com/package/@semcache/mcp) | [semcache-io/semcache-mcp](https://github.com/semcache-io/semcache-mcp) |
 
 ## Documentation & Support
 
