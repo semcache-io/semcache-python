@@ -4,6 +4,7 @@ import base64
 import email.utils
 import logging
 import random
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -66,23 +67,92 @@ def validate_endpoint(endpoint: str) -> tuple[str, bool]:
     return trimmed, is_loopback
 
 
+_TRUSTED_REGION_APEXES = ("api.semcache.io", "api.staging.semcache.io")
+_MAX_REGION_CACHE_ENTRIES = 1024
+
+
+def _is_valid_region_slug(slug: str) -> bool:
+    return (
+        2 <= len(slug) <= 32
+        and slug[0].isascii()
+        and slug[0].islower()
+        and slug[-1].isascii()
+        and (slug[-1].islower() or slug[-1].isdigit())
+        and all(ch.isascii() and (ch.islower() or ch.isdigit() or ch == "-") for ch in slug)
+        and "--" not in slug
+    )
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    return (hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+
+def _trusted_region_apex(hostname: str | None) -> str | None:
+    lower = (hostname or "").lower()
+    for apex in _TRUSTED_REGION_APEXES:
+        if lower == apex:
+            return apex
+        suffix = f".{apex}"
+        if lower.endswith(suffix):
+            prefix = lower[: -len(suffix)]
+            if _is_valid_region_slug(prefix):
+                return apex
+    return None
+
+
+def resolve_trusted_redirect_endpoint(candidate: str, configured_base_url: str) -> str | None:
+    """Validate an HTTP 421 target endpoint before forwarding bearer credentials."""
+    target = urlparse(candidate.strip())
+    configured = urlparse(configured_base_url.strip())
+    if not target.scheme or not target.hostname or not configured.hostname:
+        return None
+    if target.username or target.password or target.query or target.fragment:
+        return None
+    if target.path not in ("", "/"):
+        return None
+    if _is_loopback_host(configured.hostname):
+        if target.scheme != configured.scheme or not _is_loopback_host(target.hostname):
+            return None
+        return f"{target.scheme}://{target.netloc}".rstrip("/")
+    if target.scheme != "https" or target.port is not None:
+        return None
+    configured_apex = _trusted_region_apex(configured.hostname)
+    target_apex = _trusted_region_apex(target.hostname)
+    if configured_apex is None or configured_apex != target_apex:
+        return None
+    return f"https://{target.hostname.lower()}"
+
+
+class RegionEndpointCache:
+    """Bounded thread-safe per-cacheId regional endpoint cache."""
+
+    def __init__(self, max_entries: int = _MAX_REGION_CACHE_ENTRIES) -> None:
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[str, str] = {}
+
+    def get(self, cache_id: str, default: str) -> str:
+        with self._lock:
+            return self._entries.get(cache_id, default)
+
+    def set(self, cache_id: str, endpoint: str) -> None:
+        with self._lock:
+            if cache_id in self._entries:
+                del self._entries[cache_id]
+            elif len(self._entries) >= self._max_entries:
+                oldest = next(iter(self._entries))
+                del self._entries[oldest]
+            self._entries[cache_id] = endpoint
+
+    def delete(self, cache_id: str) -> None:
+        with self._lock:
+            self._entries.pop(cache_id, None)
+
+
 def regional_endpoint(region: str) -> str:
     """Build the regional API endpoint URL for a Semcache region identifier."""
     trimmed = region.strip()
-    valid = (
-        trimmed == region
-        and 2 <= len(trimmed) <= 32
-        and trimmed[0].isascii()
-        and trimmed[0].islower()
-        and trimmed[-1].isascii()
-        and (trimmed[-1].islower() or trimmed[-1].isdigit())
-        and all(
-            ch.isascii() and (ch.islower() or ch.isdigit() or ch == "-")
-            for ch in trimmed
-        )
-        and "--" not in trimmed
-    )
-    if not valid:
+    if trimmed != region or not _is_valid_region_slug(trimmed):
         raise ValueError(
             f"invalid region '{region}': expected lowercase region identifier like 'eu-central-1'"
         )

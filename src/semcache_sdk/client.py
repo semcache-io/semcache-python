@@ -12,6 +12,7 @@ from typing import Any, Literal
 import httpx2
 
 from semcache_sdk._http import (
+    RegionEndpointCache,
     build_delete_payload,
     build_get_payload,
     build_list_bundles_payload,
@@ -32,6 +33,7 @@ from semcache_sdk._http import (
     paginate_async,
     paginate_sync,
     resolve_endpoint,
+    resolve_trusted_redirect_endpoint,
     validate_concurrency,
     validate_page_size,
 )
@@ -81,6 +83,7 @@ class Client:
         call_timeout: float = 10.0,
         get_timeout: float = 1.5,
         retry: RetryPolicy | None = None,
+        follow_region_redirects: bool = False,
         transport: httpx2.BaseTransport | None = None,
     ) -> None:
         base_url, is_loopback = resolve_endpoint(endpoint, region)
@@ -96,6 +99,8 @@ class Client:
         self._call_timeout = call_timeout
         self._get_timeout = get_timeout
         self._retry = policy
+        self._follow_region_redirects = follow_region_redirects
+        self._region_endpoints = RegionEndpointCache()
         self._http = httpx2.Client(
             base_url=base_url,
             headers=_default_headers(api_key),
@@ -145,11 +150,19 @@ class Client:
         *,
         retryable: bool,
         timeout: float,
+        cache_id: str | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
+        active_base_url = (
+            self._region_endpoints.get(cache_id, self._base_url)
+            if self._follow_region_redirects and cache_id is not None
+            else self._base_url
+        )
+        followed_region_redirect = False
 
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+        while attempt <= max_attempts:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SemcacheError(
@@ -157,17 +170,33 @@ class Client:
                     status=504,
                     detail="request deadline exceeded",
                 )
+            target = path if active_base_url == self._base_url else f"{active_base_url}{path}"
             try:
                 if method == "GET":
-                    resp = self._http.get(path, timeout=remaining)
+                    resp = self._http.get(target, timeout=remaining)
                 else:
-                    resp = self._http.post(path, json=payload, timeout=remaining)
+                    resp = self._http.post(target, json=payload, timeout=remaining)
             except Exception as exc:
                 err = map_transport_error(exc)
             else:
                 if 200 <= resp.status_code < 300:
                     return decode_json_object(resp)
                 err = decode_error_response(resp)
+
+            if (
+                err.kind == "wrong_region"
+                and self._follow_region_redirects
+                and cache_id is not None
+            ):
+                if not followed_region_redirect and err.endpoint:
+                    trusted = resolve_trusted_redirect_endpoint(err.endpoint, self._base_url)
+                    if trusted is not None and trusted != active_base_url:
+                        followed_region_redirect = True
+                        active_base_url = trusted
+                        self._region_endpoints.set(cache_id, trusted)
+                        continue
+                self._region_endpoints.delete(cache_id)
+                raise err
 
             if attempt >= max_attempts or not err.is_retryable():
                 raise err
@@ -179,6 +208,7 @@ class Client:
                 raise err
             if wait > 0:
                 time.sleep(wait)
+            attempt += 1
 
         raise SemcacheError(kind="internal", status=500, detail="retry loop exhausted")
 
@@ -219,6 +249,7 @@ class Client:
             payload,
             retryable=True,
             timeout=self._call_timeout if _timeout is None else _timeout,
+            cache_id=cid,
         )
         return decode_get_response(
             data,
@@ -264,6 +295,7 @@ class Client:
             payload,
             retryable=retryable,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_set_response(data)
 
@@ -286,6 +318,7 @@ class Client:
             ),
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return bool(data["deleted"])
 
@@ -297,6 +330,7 @@ class Client:
             {"bundle_id": bundle_id},
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return bool(data["deleted"])
 
@@ -342,6 +376,7 @@ class Client:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_versions_response(data)
 
@@ -395,6 +430,7 @@ class Client:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
 
@@ -455,6 +491,7 @@ class Client:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_list_bundles_response(data)
 
@@ -507,6 +544,7 @@ class Client:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_diff_response(
             data,
@@ -616,6 +654,7 @@ class AsyncClient:
         call_timeout: float = 10.0,
         get_timeout: float = 1.5,
         retry: RetryPolicy | None = None,
+        follow_region_redirects: bool = False,
         transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         base_url, is_loopback = resolve_endpoint(endpoint, region)
@@ -631,6 +670,8 @@ class AsyncClient:
         self._call_timeout = call_timeout
         self._get_timeout = get_timeout
         self._retry = policy
+        self._follow_region_redirects = follow_region_redirects
+        self._region_endpoints = RegionEndpointCache()
         self._http = httpx2.AsyncClient(
             base_url=base_url,
             headers=_default_headers(api_key),
@@ -680,11 +721,19 @@ class AsyncClient:
         *,
         retryable: bool,
         timeout: float,
+        cache_id: str | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
+        active_base_url = (
+            self._region_endpoints.get(cache_id, self._base_url)
+            if self._follow_region_redirects and cache_id is not None
+            else self._base_url
+        )
+        followed_region_redirect = False
 
-        for attempt in range(1, max_attempts + 1):
+        attempt = 1
+        while attempt <= max_attempts:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SemcacheError(
@@ -692,17 +741,33 @@ class AsyncClient:
                     status=504,
                     detail="request deadline exceeded",
                 )
+            target = path if active_base_url == self._base_url else f"{active_base_url}{path}"
             try:
                 if method == "GET":
-                    resp = await self._http.get(path, timeout=remaining)
+                    resp = await self._http.get(target, timeout=remaining)
                 else:
-                    resp = await self._http.post(path, json=payload, timeout=remaining)
+                    resp = await self._http.post(target, json=payload, timeout=remaining)
             except Exception as exc:
                 err = map_transport_error(exc)
             else:
                 if 200 <= resp.status_code < 300:
                     return decode_json_object(resp)
                 err = decode_error_response(resp)
+
+            if (
+                err.kind == "wrong_region"
+                and self._follow_region_redirects
+                and cache_id is not None
+            ):
+                if not followed_region_redirect and err.endpoint:
+                    trusted = resolve_trusted_redirect_endpoint(err.endpoint, self._base_url)
+                    if trusted is not None and trusted != active_base_url:
+                        followed_region_redirect = True
+                        active_base_url = trusted
+                        self._region_endpoints.set(cache_id, trusted)
+                        continue
+                self._region_endpoints.delete(cache_id)
+                raise err
 
             if attempt >= max_attempts or not err.is_retryable():
                 raise err
@@ -714,6 +779,7 @@ class AsyncClient:
                 raise err
             if wait > 0:
                 await asyncio.sleep(wait)
+            attempt += 1
 
         raise SemcacheError(kind="internal", status=500, detail="retry loop exhausted")
 
@@ -754,6 +820,7 @@ class AsyncClient:
             payload,
             retryable=True,
             timeout=self._call_timeout if _timeout is None else _timeout,
+            cache_id=cid,
         )
         return decode_get_response(
             data,
@@ -799,6 +866,7 @@ class AsyncClient:
             payload,
             retryable=retryable,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_set_response(data)
 
@@ -821,6 +889,7 @@ class AsyncClient:
             ),
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return bool(data["deleted"])
 
@@ -832,6 +901,7 @@ class AsyncClient:
             {"bundle_id": bundle_id},
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return bool(data["deleted"])
 
@@ -879,6 +949,7 @@ class AsyncClient:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_versions_response(data)
 
@@ -932,6 +1003,7 @@ class AsyncClient:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
 
@@ -992,6 +1064,7 @@ class AsyncClient:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_list_bundles_response(data)
 
@@ -1044,6 +1117,7 @@ class AsyncClient:
             payload,
             retryable=True,
             timeout=self._call_timeout,
+            cache_id=cid,
         )
         return decode_diff_response(
             data,

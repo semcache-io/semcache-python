@@ -185,6 +185,13 @@ with Client(api_key="...", region="eu-central-1") as client:
             print(f"Cache is hosted in {err.region}: {err.endpoint}")
 ```
 
+For multi-region apps connecting through the global endpoint (`https://api.semcache.io`), opt in to `follow_region_redirects=True` on `Client` or `AsyncClient` to automatically follow verified regional `421` redirects (at most once per call) and cache the resolved endpoint per `cache_id`:
+
+```python
+with Client(api_key="...", follow_region_redirects=True) as client:
+    client.get(cache_id, bundle_id="docs", question="What is the SLA?")
+```
+
 ## Graceful Degradation & Error Handling
 
 `get_or_set` degrades gracefully on transient cache errors (`err.is_degradable()` — `unavailable`, `rate_limited`, `deadline_exceeded`), invoking your `produce` callback and returning `GetOrSetMiss(..., degraded=True, stored=False, degrade_error=err)`. Non-degradable errors such as `401 unauthorized` or `421 wrong_region` propagate immediately.

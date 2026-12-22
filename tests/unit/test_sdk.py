@@ -1323,3 +1323,123 @@ def test_should_guard_cursor_cycles_and_empty_starting_cursor() -> None:
         items = [b.bundle_id for b in client.iter_bundles(CACHE_ID)]
         assert items == ["b1", "b2", "b3"]
         assert calls == 3
+
+
+def test_should_follow_verified_421_region_redirects_and_cache_per_cache_id() -> None:
+    seen_urls: list[str] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen_urls.append(str(req.url))
+        if req.url.host == "api.semcache.io":
+            return httpx2.Response(
+                421,
+                headers={"content-type": "application/problem+json"},
+                json={
+                    "status": 421,
+                    "kind": "wrong_region",
+                    "detail": "Hosted in eu-central-1",
+                    "region": "eu-central-1",
+                    "endpoint": "https://eu-central-1.api.semcache.io/",
+                },
+            )
+        if req.url.path.endswith("/set"):
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "ee" * 32, "revision": 1},
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "cache_id": CACHE_ID,
+                "encrypted": False,
+                "candidates": [],
+                "reason": "no_entries",
+            },
+        )
+
+    with Client(
+        endpoint="https://api.semcache.io",
+        api_key="semc_test",
+        follow_region_redirects=True,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        res = client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert res.candidates == ()
+        set_res = client.set(
+            CACHE_ID, bundle_id="b1", question="Q?", answer="A", only_if_new=True
+        )
+        assert set_res.stored is True
+
+    assert seen_urls == [
+        f"https://api.semcache.io/v1/caches/{CACHE_ID}/get",
+        f"https://eu-central-1.api.semcache.io/v1/caches/{CACHE_ID}/get",
+        f"https://eu-central-1.api.semcache.io/v1/caches/{CACHE_ID}/set",
+    ]
+
+
+async def test_should_reject_untrusted_421_redirect_targets_and_prevent_loops() -> None:
+    untrusted = [
+        "https://evil.example.com",
+        "https://api.semcache.io.evil.com",
+        "http://eu-central-1.api.semcache.io",
+        "https://user:pass@eu-central-1.api.semcache.io",
+        "https://eu-central-1.api.semcache.io:8443",
+        "https://eu-central-1.api.semcache.io/extra",
+        "https://eu-central-1.api.staging.semcache.io",
+    ]
+    for bad in untrusted:
+        calls = 0
+
+        def bad_handler(req: httpx2.Request, target: str = bad) -> httpx2.Response:
+            nonlocal calls
+            calls += 1
+            return httpx2.Response(
+                421,
+                headers={"content-type": "application/problem+json"},
+                json={"status": 421, "kind": "wrong_region", "detail": "bad", "endpoint": target},
+            )
+
+        async with AsyncClient(
+            endpoint="https://api.semcache.io",
+            api_key="semc_test",
+            follow_region_redirects=True,
+            transport=httpx2.MockTransport(bad_handler),
+        ) as client:
+            with pytest.raises(SemcacheError) as exc:
+                await client.get(CACHE_ID, bundle_id="b1", question="Q?")
+            assert exc.value.kind == "wrong_region"
+        assert calls == 1
+
+    # Single-hop loop guard + async sticky redirect
+    async_urls: list[str] = []
+
+    def loop_handler(req: httpx2.Request) -> httpx2.Response:
+        async_urls.append(str(req.url))
+        nxt = (
+            "https://us-east-1.api.semcache.io"
+            if req.url.host == "eu-central-1.api.semcache.io"
+            else "https://eu-central-1.api.semcache.io"
+        )
+        return httpx2.Response(
+            421,
+            headers={"content-type": "application/problem+json"},
+            json={"status": 421, "kind": "wrong_region", "detail": "loop", "endpoint": nxt},
+        )
+
+    async with AsyncClient(
+        endpoint="https://api.semcache.io",
+        api_key="semc_test",
+        follow_region_redirects=True,
+        transport=httpx2.MockTransport(loop_handler),
+    ) as client:
+        with pytest.raises(SemcacheError) as exc:
+            await client.set(
+                CACHE_ID, bundle_id="b1", question="Q?", answer="A", only_if_new=True
+            )
+        assert exc.value.kind == "wrong_region"
+
+    assert async_urls == [
+        f"https://api.semcache.io/v1/caches/{CACHE_ID}/set",
+        f"https://eu-central-1.api.semcache.io/v1/caches/{CACHE_ID}/set",
+    ]
