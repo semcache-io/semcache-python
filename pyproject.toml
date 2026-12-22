@@ -5,7 +5,7 @@ description = "Official Python SDK for Semcache semantic caching with optional c
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Oonga Studio LTD", email = "support@oonga.studio" }]
+authors = [{ name = "Oonga Studio LTD", email = "support@semcache.io" }]
 requires-python = ">=3.11"
 keywords = ["semcache", "semantic-cache", "llm", "rag", "cache", "ai", "encryption"]
 classifiers = [
