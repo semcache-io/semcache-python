@@ -9,7 +9,8 @@ Official Python SDK for [Semcache](https://semcache.io) — semantic and exact c
 
 - **Python 3.11+** with strict PEP 561 typing (`py.typed`)
 - **Sync & Async** clients (`Client` and `AsyncClient`)
-- **Porcelain handles** (`client.cache(...)` and `cache.bundle(...)`) layered cleanly over the **Plumbing API**
+- **Porcelain handles** (`client.cache(...)` and `cache.bundle(...)`) with optional **observe-only shadow mode** (`mode="observe"`)
+- **Zero-extra-dependency integrations (`semcache_sdk.integrations`)** for OpenAI Responses & Chat Completions, Anthropic Messages, LangGraph / agent nodes & tools, and LlamaIndex query engines
 - **Graceful degradation** in `get_or_set` so cache outages never take down your LLM path
 - **Zero-knowledge client-side encryption** (`Keyring` with seamless key rotation)
 
@@ -107,6 +108,84 @@ async def main() -> None:
             print(entry.question, "->", entry.answer)
 
 asyncio.run(main())
+```
+
+## Observe-Only (Shadow Mode) Rollout
+
+Measure real hit rate and inspect side-by-side answer quality on live traffic before serving a single cached answer to users. Set `mode="observe"` on `client.cache(...)` or per call; your LLM always runs and its live output is always returned while Semcache shadows lookups, seeds misses, and reports `{hit, cached_answer, live_answer, lookup_latency_ms}` to `on_observe`:
+
+```python
+import os
+from semcache_sdk import Client, ObserveEvent, ProducedAnswer
+
+def log_shadow(ev: ObserveEvent) -> None:
+    print({"shadow_hit": ev.hit, "matched_by": ev.matched_by, "ms": ev.lookup_latency_ms})
+
+with Client(api_key=os.environ["SEMCACHE_API_KEY"]) as client:
+    cache = client.cache(
+        os.environ["SEMCACHE_CACHE_ID"],
+        default_expire_in_seconds=86_400,
+        mode="active" if os.getenv("SEMCACHE_MODE") == "active" else "observe",
+        on_observe=log_shadow,
+    )
+    bundle = cache.bundle("customer-handbook", "v2026.1")
+    outcome = bundle.get_or_set(
+        "What is the refund policy?",
+        lambda: ProducedAnswer("Refunds are available within 14 days."),
+    )
+```
+
+Flip `SEMCACHE_MODE=active` when ready to serve verified hits in under 100 ms and skip repeat LLM calls.
+
+## Framework & LLM Client Integrations (`semcache_sdk.integrations`)
+
+All integrations are duck-typed with zero mandatory extra dependencies and work with both sync and async clients, `mode="observe"`, and client-side `Keyring` encryption:
+
+```python
+from openai import OpenAI
+from anthropic import Anthropic
+from semcache_sdk import Client
+from semcache_sdk.integrations import (
+    SemcacheQueryEngine,
+    cached_anthropic_message,
+    cached_openai_response,
+    semcache_node,
+    semcache_tool,
+)
+
+semcache = Client(api_key=os.environ["SEMCACHE_API_KEY"])
+bundle = semcache.cache(os.environ["SEMCACHE_CACHE_ID"], default_expire_in_seconds=86_400).bundle(
+    "policy-44cfr", "v2024"
+)
+
+# 1. OpenAI Responses API (also available: cached_openai_chat & async_* variants)
+res = cached_openai_response(
+    bundle,
+    OpenAI(),
+    question="What is the flood deductible?",
+    model="gpt-5-mini",
+    input="Answer from the policy: What is the flood deductible?",
+)
+
+# 2. Anthropic Messages API (skips tool_use blocks automatically)
+msg = cached_anthropic_message(
+    bundle,
+    Anthropic(),
+    question="What is the flood deductible?",
+    model="claude-sonnet-4-6",
+    max_tokens=512,
+    messages=[{"role": "user", "content": "What is the flood deductible?"}],
+)
+
+# 3. LangGraph node wrapper (preserves extra state keys on misses, skips LLM on hits)
+cached_qa_node = semcache_node(bundle, my_rag_node)
+
+# 4. Read-only agent tool wrapper (LangGraph / LangChain / PydanticAI / OpenAI Agents SDK)
+cached_lookup = semcache_tool(bundle, lookup_policy_answer)
+
+# 5. LlamaIndex query engine wrapper (with .with_version(...) on doc updates)
+cached_engine = SemcacheQueryEngine(index.as_query_engine(), bundle)
+response = cached_engine.query("What is the flood deductible?")
 ```
 
 ## TTL & Expiration

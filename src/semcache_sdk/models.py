@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -7,11 +8,18 @@ from typing import Literal
 DEFAULT_BUNDLE_VERSION = "default"
 DEFAULT_ENDPOINT = "https://api.semcache.io"
 
+CacheMode = Literal["active", "observe"]
 MatchedBy = Literal["exact_text", "meaning"]
 NoCandidatesReason = Literal["no_entries", "no_match"]
 
 _RETRYABLE_KINDS = frozenset({"unavailable", "rate_limited"})
 _DEGRADABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded"})
+
+
+def validate_cache_mode(mode: CacheMode) -> CacheMode:
+    if mode not in ("active", "observe"):
+        raise ValueError("mode must be 'active' or 'observe'")
+    return mode
 
 
 def validate_positive_seconds(value: int | None, *, name: str) -> None:
@@ -208,6 +216,33 @@ class ProducedAnswer:
 
 
 @dataclass(frozen=True, slots=True)
+class ObserveEvent:
+    """Shadow-mode comparison record emitted when `mode="observe"`."""
+
+    cache_id: str
+    bundle_id: str
+    bundle_version: str
+    question: str
+    hit: bool
+    live_answer: str
+    stored: bool
+    degraded: bool
+    cached_answer: str | None = None
+    matched_question: str | None = None
+    matched_by: MatchedBy | None = None
+    probability: float | None = None
+    etag: str | None = None
+    revision: int | None = None
+    lookup_latency_ms: int | None = None
+    degrade_error: SemcacheError | None = None
+    store_error: SemcacheError | None = None
+
+
+OnObserveCallback = Callable[[ObserveEvent], None]
+AsyncOnObserveCallback = Callable[[ObserveEvent], None | Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
 class GetOrSetHit:
     answer: str
     matched_question: str
@@ -229,6 +264,7 @@ class GetOrSetMiss:
     etag: str | None = None
     degrade_error: SemcacheError | None = None
     store_error: SemcacheError | None = None
+    observed: ObserveEvent | None = None
 
 
 GetOrSetOutcome = GetOrSetHit | GetOrSetMiss

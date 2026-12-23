@@ -8,19 +8,23 @@ from typing import TYPE_CHECKING
 from semcache_sdk._http import normalize_cache_id
 from semcache_sdk.crypto import Keyring
 from semcache_sdk.models import (
+    AsyncOnObserveCallback,
     BundleSummaryRecord,
     BundleVersionRecord,
     BundleVersionsPage,
+    CacheMode,
     DiffResult,
     EntryRecord,
     GetOrSetOutcome,
     GetResult,
     ListBundlesPage,
     ListEntriesResult,
+    OnObserveCallback,
     ProducedAnswer,
     SemcacheError,
     SetResult,
     resolve_expiry,
+    validate_cache_mode,
     validate_positive_seconds,
 )
 
@@ -35,7 +39,14 @@ class CacheHandle:
     default TTL applied to writes when neither `expire_in_seconds` nor `expire_at` is set.
     """
 
-    __slots__ = ("_client", "_cache_id", "_keyring", "_default_expire_in_seconds")
+    __slots__ = (
+        "_client",
+        "_cache_id",
+        "_keyring",
+        "_default_expire_in_seconds",
+        "_mode",
+        "_on_observe",
+    )
 
     def __init__(
         self,
@@ -44,12 +55,16 @@ class CacheHandle:
         *,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: OnObserveCallback | None = None,
     ) -> None:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         self._client = client
         self._cache_id = normalize_cache_id(cache_id)
         self._keyring = client.keyring if keyring is None else keyring
         self._default_expire_in_seconds = default_expire_in_seconds
+        self._mode: CacheMode = validate_cache_mode(mode)
+        self._on_observe = on_observe
 
     @property
     def cache_id(self) -> str:
@@ -62,6 +77,14 @@ class CacheHandle:
     @property
     def default_expire_in_seconds(self) -> int | None:
         return self._default_expire_in_seconds
+
+    @property
+    def mode(self) -> CacheMode:
+        return self._mode
+
+    @property
+    def on_observe(self) -> OnObserveCallback | None:
+        return self._on_observe
 
     def bundle(self, bundle_id: str, bundle_version: str | None = None) -> BundleHandle:
         """Return a scoped handle bound to `bundle_id` and an optional `bundle_version`."""
@@ -126,6 +149,8 @@ class CacheHandle:
         *,
         bundle_version: str | None = None,
         consistent: bool = False,
+        mode: CacheMode | None = None,
+        on_observe: OnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         return self._client.get_or_set(
             self._cache_id,
@@ -136,6 +161,8 @@ class CacheHandle:
             consistent=consistent,
             keyring=self._keyring,
             default_expire_in_seconds=self._default_expire_in_seconds,
+            mode=self._mode if mode is None else mode,
+            on_observe=self._on_observe if on_observe is None else on_observe,
         )
 
     def delete(
@@ -310,6 +337,14 @@ class BundleHandle:
         return self._cache.cache_id
 
     @property
+    def cache_handle(self) -> CacheHandle:
+        return self._cache
+
+    @property
+    def mode(self) -> CacheMode:
+        return self._cache.mode
+
+    @property
     def bundle_id(self) -> str:
         return self._bundle_id
 
@@ -365,6 +400,8 @@ class BundleHandle:
         produce: Callable[[], ProducedAnswer],
         *,
         consistent: bool = False,
+        mode: CacheMode | None = None,
+        on_observe: OnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         return self._cache.get_or_set(
             self._bundle_id,
@@ -372,6 +409,8 @@ class BundleHandle:
             produce,
             bundle_version=self._bundle_version,
             consistent=consistent,
+            mode=mode,
+            on_observe=on_observe,
         )
 
     def delete(self, question: str) -> bool:
@@ -468,7 +507,14 @@ class AsyncCacheHandle:
     default TTL applied to writes when neither `expire_in_seconds` nor `expire_at` is set.
     """
 
-    __slots__ = ("_client", "_cache_id", "_keyring", "_default_expire_in_seconds")
+    __slots__ = (
+        "_client",
+        "_cache_id",
+        "_keyring",
+        "_default_expire_in_seconds",
+        "_mode",
+        "_on_observe",
+    )
 
     def __init__(
         self,
@@ -477,12 +523,16 @@ class AsyncCacheHandle:
         *,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: AsyncOnObserveCallback | None = None,
     ) -> None:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         self._client = client
         self._cache_id = normalize_cache_id(cache_id)
         self._keyring = client.keyring if keyring is None else keyring
         self._default_expire_in_seconds = default_expire_in_seconds
+        self._mode: CacheMode = validate_cache_mode(mode)
+        self._on_observe = on_observe
 
     @property
     def cache_id(self) -> str:
@@ -495,6 +545,14 @@ class AsyncCacheHandle:
     @property
     def default_expire_in_seconds(self) -> int | None:
         return self._default_expire_in_seconds
+
+    @property
+    def mode(self) -> CacheMode:
+        return self._mode
+
+    @property
+    def on_observe(self) -> AsyncOnObserveCallback | None:
+        return self._on_observe
 
     def bundle(self, bundle_id: str, bundle_version: str | None = None) -> AsyncBundleHandle:
         """Return a scoped async handle bound to `bundle_id` and an optional `bundle_version`."""
@@ -559,6 +617,8 @@ class AsyncCacheHandle:
         *,
         bundle_version: str | None = None,
         consistent: bool = False,
+        mode: CacheMode | None = None,
+        on_observe: AsyncOnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         return await self._client.get_or_set(
             self._cache_id,
@@ -569,6 +629,8 @@ class AsyncCacheHandle:
             consistent=consistent,
             keyring=self._keyring,
             default_expire_in_seconds=self._default_expire_in_seconds,
+            mode=self._mode if mode is None else mode,
+            on_observe=self._on_observe if on_observe is None else on_observe,
         )
 
     async def delete(
@@ -747,6 +809,14 @@ class AsyncBundleHandle:
         return self._cache.cache_id
 
     @property
+    def cache_handle(self) -> AsyncCacheHandle:
+        return self._cache
+
+    @property
+    def mode(self) -> CacheMode:
+        return self._cache.mode
+
+    @property
     def bundle_id(self) -> str:
         return self._bundle_id
 
@@ -802,6 +872,8 @@ class AsyncBundleHandle:
         produce: Callable[[], Awaitable[ProducedAnswer]],
         *,
         consistent: bool = False,
+        mode: CacheMode | None = None,
+        on_observe: AsyncOnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         return await self._cache.get_or_set(
             self._bundle_id,
@@ -809,6 +881,8 @@ class AsyncBundleHandle:
             produce,
             bundle_version=self._bundle_version,
             consistent=consistent,
+            mode=mode,
+            on_observe=on_observe,
         )
 
     async def delete(self, question: str) -> bool:

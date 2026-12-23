@@ -1,13 +1,13 @@
 [project]
 name = "semcache-sdk"
-version = "0.3.0"
+version = "0.4.0"
 description = "Official Python SDK for Semcache semantic caching with optional client-side AES-256-GCM encryption."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Oonga Studio LTD", email = "support@semcache.io" }]
 requires-python = ">=3.11"
-keywords = ["semcache", "semantic-cache", "llm", "rag", "cache", "ai", "encryption"]
+keywords = ["semcache", "semantic-cache", "llm", "rag", "cache", "ai", "langgraph", "llamaindex", "openai", "anthropic", "encryption"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

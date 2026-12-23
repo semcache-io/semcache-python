@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime
 from typing import Any, Literal
 
@@ -44,9 +46,13 @@ from semcache_sdk._http import (
 from semcache_sdk.crypto import Keyring
 from semcache_sdk.handles import AsyncCacheHandle, CacheHandle
 from semcache_sdk.models import (
+    DEFAULT_BUNDLE_VERSION,
+    AsyncOnObserveCallback,
     BundleSummaryRecord,
     BundleVersionRecord,
     BundleVersionsPage,
+    CacheMode,
+    Candidate,
     DiffResult,
     EntryRecord,
     GetOrSetHit,
@@ -55,16 +61,42 @@ from semcache_sdk.models import (
     GetResult,
     ListBundlesPage,
     ListEntriesResult,
+    ObserveEvent,
+    OnObserveCallback,
     ProducedAnswer,
     RegionsResult,
     RetryPolicy,
     SemcacheError,
     SetResult,
     resolve_expiry,
+    validate_cache_mode,
     validate_positive_seconds,
 )
 
 logger = logging.getLogger("semcache_sdk")
+
+
+def _safe_invoke_sync_observe(callback: OnObserveCallback | None, event: ObserveEvent) -> None:
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception:
+        logger.warning("on_observe callback raised an exception", exc_info=True)
+
+
+async def _safe_invoke_async_observe(
+    callback: AsyncOnObserveCallback | None,
+    event: ObserveEvent,
+) -> None:
+    if callback is None:
+        return
+    try:
+        res = callback(event)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        logger.warning("on_observe callback raised an exception", exc_info=True)
 
 
 def _default_headers(api_key: str | None) -> dict[str, str]:
@@ -139,6 +171,8 @@ class Client:
         *,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: OnObserveCallback | None = None,
     ) -> CacheHandle:
         """Return a scoped handle bound to `cache_id`."""
         return CacheHandle(
@@ -146,6 +180,8 @@ class Client:
             cache_id,
             keyring=keyring,
             default_expire_in_seconds=default_expire_in_seconds,
+            mode=mode,
+            on_observe=on_observe,
         )
 
     def _request_json(
@@ -599,8 +635,137 @@ class Client:
         consistent: bool = False,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: OnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
+        effective_mode = validate_cache_mode(mode)
+        if effective_mode == "observe":
+            cid = normalize_cache_id(cache_id)
+            effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+            started = time.monotonic()
+            shadow_candidate: Candidate | None = None
+            shadow_error: SemcacheError | None = None
+            try:
+                res = self.get(
+                    cid,
+                    bundle_id=bundle_id,
+                    bundle_version=bundle_version,
+                    question=question,
+                    k=1,
+                    consistent=consistent,
+                    keyring=keyring,
+                    _timeout=self._get_timeout,
+                )
+                if res.candidates:
+                    shadow_candidate = res.candidates[0]
+            except SemcacheError as err:
+                logger.warning("observe-mode cache lookup failed: %s", err)
+                shadow_error = err
+            lookup_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+
+            produced = produce()
+            if shadow_error is not None:
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=question,
+                    hit=False,
+                    live_answer=produced.answer,
+                    stored=False,
+                    degraded=True,
+                    lookup_latency_ms=lookup_ms,
+                    degrade_error=shadow_error,
+                )
+                _safe_invoke_sync_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=True,
+                    degrade_error=shadow_error,
+                    observed=event,
+                )
+
+            if shadow_candidate is not None:
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=question,
+                    hit=True,
+                    live_answer=produced.answer,
+                    cached_answer=shadow_candidate.answer,
+                    matched_question=shadow_candidate.question,
+                    matched_by=shadow_candidate.matched_by,
+                    probability=shadow_candidate.probability,
+                    etag=shadow_candidate.etag,
+                    revision=shadow_candidate.revision,
+                    stored=False,
+                    degraded=False,
+                    lookup_latency_ms=lookup_ms,
+                )
+                _safe_invoke_sync_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    observed=event,
+                )
+
+            stored = False
+            revision: int | None = None
+            etag: str | None = None
+            store_error: SemcacheError | None = None
+            if produced.cacheable:
+                expire_in_seconds, expire_at = resolve_expiry(
+                    produced.expire_in_seconds,
+                    produced.expire_at,
+                    default_expire_in_seconds,
+                )
+                try:
+                    set_res = self.set(
+                        cid,
+                        bundle_id=bundle_id,
+                        bundle_version=bundle_version,
+                        question=question,
+                        answer=produced.answer,
+                        expire_in_seconds=expire_in_seconds,
+                        expire_at=expire_at,
+                        keyring=keyring,
+                    )
+                    stored = set_res.stored
+                    revision = set_res.revision
+                    etag = set_res.etag
+                except SemcacheError as err:
+                    logger.warning("observe-mode best-effort set failed: %s", err)
+                    store_error = err
+
+            event = ObserveEvent(
+                cache_id=cid,
+                bundle_id=bundle_id,
+                bundle_version=effective_version,
+                question=question,
+                hit=False,
+                live_answer=produced.answer,
+                stored=stored,
+                degraded=False,
+                etag=etag,
+                revision=revision,
+                lookup_latency_ms=lookup_ms,
+                store_error=store_error,
+            )
+            _safe_invoke_sync_observe(on_observe, event)
+            return GetOrSetMiss(
+                answer=produced.answer,
+                stored=stored,
+                degraded=False,
+                revision=revision,
+                etag=etag,
+                store_error=store_error,
+                observed=event,
+            )
+
         degrade_error: SemcacheError | None = None
         try:
             res = self.get(
@@ -737,6 +902,8 @@ class AsyncClient:
         *,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: AsyncOnObserveCallback | None = None,
     ) -> AsyncCacheHandle:
         """Return a scoped async handle bound to `cache_id`."""
         return AsyncCacheHandle(
@@ -744,6 +911,8 @@ class AsyncClient:
             cache_id,
             keyring=keyring,
             default_expire_in_seconds=default_expire_in_seconds,
+            mode=mode,
+            on_observe=on_observe,
         )
 
     async def _request_json(
@@ -1182,8 +1351,147 @@ class AsyncClient:
         consistent: bool = False,
         keyring: Keyring | None = None,
         default_expire_in_seconds: int | None = None,
+        mode: CacheMode = "active",
+        on_observe: AsyncOnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
+        effective_mode = validate_cache_mode(mode)
+        if effective_mode == "observe":
+            cid = normalize_cache_id(cache_id)
+            effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+
+            async def _shadow_lookup() -> tuple[Candidate | None, SemcacheError | None, int]:
+                started = time.monotonic()
+                try:
+                    res = await self.get(
+                        cid,
+                        bundle_id=bundle_id,
+                        bundle_version=bundle_version,
+                        question=question,
+                        k=1,
+                        consistent=consistent,
+                        keyring=keyring,
+                        _timeout=self._get_timeout,
+                    )
+                    cand = res.candidates[0] if res.candidates else None
+                    elapsed = max(0, int(round((time.monotonic() - started) * 1000)))
+                    return cand, None, elapsed
+                except SemcacheError as err:
+                    logger.warning("observe-mode async cache lookup failed: %s", err)
+                    elapsed = max(0, int(round((time.monotonic() - started) * 1000)))
+                    return None, err, elapsed
+
+            lookup_task = asyncio.create_task(_shadow_lookup())
+            try:
+                produced = await produce()
+            except BaseException:
+                lookup_task.cancel()
+                with suppress(BaseException):
+                    await lookup_task
+                raise
+
+            shadow_candidate, shadow_error, lookup_ms = await lookup_task
+            if shadow_error is not None:
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=question,
+                    hit=False,
+                    live_answer=produced.answer,
+                    stored=False,
+                    degraded=True,
+                    lookup_latency_ms=lookup_ms,
+                    degrade_error=shadow_error,
+                )
+                await _safe_invoke_async_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=True,
+                    degrade_error=shadow_error,
+                    observed=event,
+                )
+
+            if shadow_candidate is not None:
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=question,
+                    hit=True,
+                    live_answer=produced.answer,
+                    cached_answer=shadow_candidate.answer,
+                    matched_question=shadow_candidate.question,
+                    matched_by=shadow_candidate.matched_by,
+                    probability=shadow_candidate.probability,
+                    etag=shadow_candidate.etag,
+                    revision=shadow_candidate.revision,
+                    stored=False,
+                    degraded=False,
+                    lookup_latency_ms=lookup_ms,
+                )
+                await _safe_invoke_async_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    observed=event,
+                )
+
+            stored = False
+            revision: int | None = None
+            etag: str | None = None
+            store_error: SemcacheError | None = None
+            if produced.cacheable:
+                expire_in_seconds, expire_at = resolve_expiry(
+                    produced.expire_in_seconds,
+                    produced.expire_at,
+                    default_expire_in_seconds,
+                )
+                try:
+                    set_res = await self.set(
+                        cid,
+                        bundle_id=bundle_id,
+                        bundle_version=bundle_version,
+                        question=question,
+                        answer=produced.answer,
+                        expire_in_seconds=expire_in_seconds,
+                        expire_at=expire_at,
+                        keyring=keyring,
+                    )
+                    stored = set_res.stored
+                    revision = set_res.revision
+                    etag = set_res.etag
+                except SemcacheError as err:
+                    logger.warning("observe-mode best-effort async set failed: %s", err)
+                    store_error = err
+
+            event = ObserveEvent(
+                cache_id=cid,
+                bundle_id=bundle_id,
+                bundle_version=effective_version,
+                question=question,
+                hit=False,
+                live_answer=produced.answer,
+                stored=stored,
+                degraded=False,
+                etag=etag,
+                revision=revision,
+                lookup_latency_ms=lookup_ms,
+                store_error=store_error,
+            )
+            await _safe_invoke_async_observe(on_observe, event)
+            return GetOrSetMiss(
+                answer=produced.answer,
+                stored=stored,
+                degraded=False,
+                revision=revision,
+                etag=etag,
+                store_error=store_error,
+                observed=event,
+            )
+
         degrade_error: SemcacheError | None = None
         try:
             res = await self.get(

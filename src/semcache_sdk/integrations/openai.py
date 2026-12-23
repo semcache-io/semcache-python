@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+from collections.abc import Awaitable, Sequence
+from datetime import datetime
+from typing import Any, Protocol
+
+from semcache_sdk.handles import (
+    AsyncBundleHandle,
+    AsyncCacheHandle,
+    BundleHandle,
+    CacheHandle,
+)
+from semcache_sdk.integrations._common import (
+    CachedAnswer,
+    async_cached_qa,
+    cached_qa,
+)
+from semcache_sdk.models import (
+    AsyncOnObserveCallback,
+    CacheMode,
+    OnObserveCallback,
+    ProducedAnswer,
+)
+
+
+class _SyncResponsesAPI(Protocol):
+    def create(self, **kwargs: Any) -> Any: ...
+
+
+class _AsyncResponsesAPI(Protocol):
+    def create(self, **kwargs: Any) -> Awaitable[Any]: ...
+
+
+class _SyncOpenAIResponsesClient(Protocol):
+    @property
+    def responses(self) -> _SyncResponsesAPI: ...
+
+
+class _AsyncOpenAIResponsesClient(Protocol):
+    @property
+    def responses(self) -> _AsyncResponsesAPI: ...
+
+
+class _SyncCompletionsAPI(Protocol):
+    def create(self, **kwargs: Any) -> Any: ...
+
+
+class _AsyncCompletionsAPI(Protocol):
+    def create(self, **kwargs: Any) -> Awaitable[Any]: ...
+
+
+class _SyncChatAPI(Protocol):
+    @property
+    def completions(self) -> _SyncCompletionsAPI: ...
+
+
+class _AsyncChatAPI(Protocol):
+    @property
+    def completions(self) -> _AsyncCompletionsAPI: ...
+
+
+class _SyncOpenAIChatClient(Protocol):
+    @property
+    def chat(self) -> _SyncChatAPI: ...
+
+
+class _AsyncOpenAIChatClient(Protocol):
+    @property
+    def chat(self) -> _AsyncChatAPI: ...
+
+
+def _reject_streaming(kwargs: dict[str, Any]) -> None:
+    if kwargs.get("stream") is True:
+        raise ValueError(
+            "stream=True is not supported by cached_openai_* helpers; "
+            "use non-streaming calls or bundle.get_or_set directly."
+        )
+
+
+def _extract_responses_answer(
+    resp: Any,
+    *,
+    expire_in_seconds: int | None,
+    expire_at: datetime | str | None,
+) -> ProducedAnswer:
+    text = getattr(resp, "output_text", None)
+    if not isinstance(text, str):
+        text = ""
+    status = getattr(resp, "status", None)
+    output_items: Sequence[Any] = getattr(resp, "output", ()) or ()
+    has_non_message_call = any(
+        getattr(item, "type", None) in {"function_call", "computer_call", "mcp_call"}
+        for item in output_items
+    )
+    ok_status = status is None or status == "completed"
+    is_cacheable = ok_status and not has_non_message_call and bool(text.strip())
+    return ProducedAnswer(
+        answer=text,
+        cacheable=is_cacheable,
+        expire_in_seconds=expire_in_seconds,
+        expire_at=expire_at,
+    )
+
+
+def _extract_chat_answer(
+    resp: Any,
+    *,
+    expire_in_seconds: int | None,
+    expire_at: datetime | str | None,
+) -> ProducedAnswer:
+    choices: Sequence[Any] = getattr(resp, "choices", ()) or ()
+    if not choices:
+        return ProducedAnswer(answer="", cacheable=False)
+    first = choices[0]
+    finish_reason = getattr(first, "finish_reason", None)
+    message = getattr(first, "message", None)
+    tool_calls = getattr(message, "tool_calls", None)
+    content = getattr(message, "content", None)
+    text = content if isinstance(content, str) else ""
+    ok_finish = finish_reason is None or finish_reason == "stop"
+    is_cacheable = ok_finish and not tool_calls and bool(text.strip())
+    return ProducedAnswer(
+        answer=text,
+        cacheable=is_cacheable,
+        expire_in_seconds=expire_in_seconds,
+        expire_at=expire_at,
+    )
+
+
+def cached_openai_response(
+    target: CacheHandle | BundleHandle,
+    openai_client: _SyncOpenAIResponsesClient,
+    *,
+    question: str,
+    bundle_id: str | None = None,
+    bundle_version: str | None = None,
+    cacheable: bool = True,
+    expire_in_seconds: int | None = None,
+    expire_at: datetime | str | None = None,
+    consistent: bool = False,
+    mode: CacheMode | None = None,
+    on_observe: OnObserveCallback | None = None,
+    **create_kwargs: Any,
+) -> CachedAnswer:
+    """Cache an OpenAI Responses API call (`client.responses.create(...)`) by bundle & version."""
+    _reject_streaming(create_kwargs)
+
+    def _produce() -> ProducedAnswer:
+        resp = openai_client.responses.create(**create_kwargs)
+        return _extract_responses_answer(
+            resp,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+
+    return cached_qa(
+        target,
+        question=question,
+        produce=_produce,
+        bundle_id=bundle_id,
+        bundle_version=bundle_version,
+        cacheable=cacheable,
+        consistent=consistent,
+        mode=mode,
+        on_observe=on_observe,
+    )
+
+
+async def async_cached_openai_response(
+    target: AsyncCacheHandle | AsyncBundleHandle,
+    openai_client: _AsyncOpenAIResponsesClient,
+    *,
+    question: str,
+    bundle_id: str | None = None,
+    bundle_version: str | None = None,
+    cacheable: bool = True,
+    expire_in_seconds: int | None = None,
+    expire_at: datetime | str | None = None,
+    consistent: bool = False,
+    mode: CacheMode | None = None,
+    on_observe: AsyncOnObserveCallback | None = None,
+    **create_kwargs: Any,
+) -> CachedAnswer:
+    """Async counterpart to `cached_openai_response` for `AsyncOpenAI`."""
+    _reject_streaming(create_kwargs)
+
+    async def _produce() -> ProducedAnswer:
+        resp = await openai_client.responses.create(**create_kwargs)
+        return _extract_responses_answer(
+            resp,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+
+    return await async_cached_qa(
+        target,
+        question=question,
+        produce=_produce,
+        bundle_id=bundle_id,
+        bundle_version=bundle_version,
+        cacheable=cacheable,
+        consistent=consistent,
+        mode=mode,
+        on_observe=on_observe,
+    )
+
+
+def cached_openai_chat(
+    target: CacheHandle | BundleHandle,
+    openai_client: _SyncOpenAIChatClient,
+    *,
+    question: str,
+    bundle_id: str | None = None,
+    bundle_version: str | None = None,
+    cacheable: bool = True,
+    expire_in_seconds: int | None = None,
+    expire_at: datetime | str | None = None,
+    consistent: bool = False,
+    mode: CacheMode | None = None,
+    on_observe: OnObserveCallback | None = None,
+    **create_kwargs: Any,
+) -> CachedAnswer:
+    """Cache an OpenAI Chat Completions call (`client.chat.completions.create(...)`)."""
+    _reject_streaming(create_kwargs)
+
+    def _produce() -> ProducedAnswer:
+        resp = openai_client.chat.completions.create(**create_kwargs)
+        return _extract_chat_answer(
+            resp,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+
+    return cached_qa(
+        target,
+        question=question,
+        produce=_produce,
+        bundle_id=bundle_id,
+        bundle_version=bundle_version,
+        cacheable=cacheable,
+        consistent=consistent,
+        mode=mode,
+        on_observe=on_observe,
+    )
+
+
+async def async_cached_openai_chat(
+    target: AsyncCacheHandle | AsyncBundleHandle,
+    openai_client: _AsyncOpenAIChatClient,
+    *,
+    question: str,
+    bundle_id: str | None = None,
+    bundle_version: str | None = None,
+    cacheable: bool = True,
+    expire_in_seconds: int | None = None,
+    expire_at: datetime | str | None = None,
+    consistent: bool = False,
+    mode: CacheMode | None = None,
+    on_observe: AsyncOnObserveCallback | None = None,
+    **create_kwargs: Any,
+) -> CachedAnswer:
+    """Async counterpart to `cached_openai_chat` for `AsyncOpenAI`."""
+    _reject_streaming(create_kwargs)
+
+    async def _produce() -> ProducedAnswer:
+        resp = await openai_client.chat.completions.create(**create_kwargs)
+        return _extract_chat_answer(
+            resp,
+            expire_in_seconds=expire_in_seconds,
+            expire_at=expire_at,
+        )
+
+    return await async_cached_qa(
+        target,
+        question=question,
+        produce=_produce,
+        bundle_id=bundle_id,
+        bundle_version=bundle_version,
+        cacheable=cacheable,
+        consistent=consistent,
+        mode=mode,
+        on_observe=on_observe,
+    )
