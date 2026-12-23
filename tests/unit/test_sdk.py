@@ -6,6 +6,7 @@ import email.utils
 import json
 import threading
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -548,10 +549,14 @@ def test_should_retry_transient_errors_and_block_redirects_and_conditional_set()
 
 
 def test_should_expose_error_helper_methods_and_decode_problem_responses() -> None:
-    for kind in ("unavailable", "rate_limited", "deadline_exceeded"):
+    for kind in ("unavailable", "rate_limited"):
         err = SemcacheError(kind=kind, status=503, detail="transient")
         assert err.is_retryable() is True
         assert err.is_degradable() is True
+
+    err_deadline = SemcacheError(kind="deadline_exceeded", status=504, detail="timeout")
+    assert err_deadline.is_retryable() is False
+    assert err_deadline.is_degradable() is True
 
     for kind in (
         "invalid_input",
@@ -1443,3 +1448,269 @@ async def test_should_reject_untrusted_421_redirect_targets_and_prevent_loops() 
         f"https://api.semcache.io/v1/caches/{CACHE_ID}/set",
         f"https://eu-central-1.api.semcache.io/v1/caches/{CACHE_ID}/set",
     ]
+
+
+async def test_should_send_stable_idempotency_key_and_align_408_422_504_sync_and_async() -> None:
+    seen_keys: dict[str, list[str]] = {"set": [], "delete": [], "delete-bundle": []}
+    fail_first = True
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal fail_first
+        op = req.url.path.rsplit("/", 1)[-1]
+        key = req.headers.get("Idempotency-Key")
+        if op in seen_keys:
+            assert key is not None and len(key) > 0
+            seen_keys[op].append(key)
+        if fail_first:
+            fail_first = False
+            return httpx2.Response(
+                503,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "unavailable", "detail": "try again"},
+            )
+        if op == "set":
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "aa" * 32, "revision": 1},
+            )
+        return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": True})
+
+    policy = RetryPolicy(max_attempts=3, initial_backoff=0.001, max_backoff=0.005)
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=policy,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        fail_first = True
+        client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A")
+        fail_first = False
+        client.set(CACHE_ID, bundle_id="b1", question="Q2?", answer="A2")
+        fail_first = True
+        assert client.delete(CACHE_ID, bundle_id="b1", question="Q?") is True
+        fail_first = True
+        assert client.delete_bundle(CACHE_ID, bundle_id="b1") is True
+
+    assert len(seen_keys["set"]) == 3
+    assert seen_keys["set"][0] == seen_keys["set"][1]
+    assert seen_keys["set"][2] != seen_keys["set"][0]
+    assert len(seen_keys["delete"]) == 2 and seen_keys["delete"][0] == seen_keys["delete"][1]
+    assert (
+        len(seen_keys["delete-bundle"]) == 2
+        and seen_keys["delete-bundle"][0] == seen_keys["delete-bundle"][1]
+    )
+
+    seen_async_set: list[str] = []
+    async_attempts = 0
+
+    def async_handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal async_attempts
+        async_attempts += 1
+        key = req.headers.get("Idempotency-Key")
+        assert key is not None and len(key) > 0
+        seen_async_set.append(key)
+        if async_attempts == 1:
+            return httpx2.Response(503, text="retry")
+        return httpx2.Response(
+            200,
+            json={"cache_id": CACHE_ID, "stored": True, "etag": "bb" * 32, "revision": 2},
+        )
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=policy,
+        transport=httpx2.MockTransport(async_handler),
+    ) as aclient:
+        await aclient.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A")
+
+    assert len(seen_async_set) == 2 and seen_async_set[0] == seen_async_set[1]
+
+    for status, expected_kind, degradable in (
+        (408, "deadline_exceeded", True),
+        (504, "deadline_exceeded", True),
+        (422, "invalid_input", False),
+    ):
+        calls = 0
+
+        def status_handler(_req: httpx2.Request, code: int = status) -> httpx2.Response:
+            nonlocal calls
+            calls += 1
+            return httpx2.Response(code, text="err")
+
+        with Client(
+            "http://localhost:8080",
+            "semc_test",
+            retry=policy,
+            transport=httpx2.MockTransport(status_handler),
+        ) as client:
+            with pytest.raises(SemcacheError) as exc:
+                client.get(CACHE_ID, bundle_id="b1", question="Q?")
+            assert exc.value.kind == expected_kind
+            assert exc.value.status == status
+            assert exc.value.is_retryable() is False
+            assert exc.value.is_degradable() is degradable
+            assert calls == 1
+
+
+def test_should_wrap_malformed_2xx_payloads_as_internal_semcache_error() -> None:
+    payloads: list[bytes] = [b"{broken", b"[]", b'{"wrong": 1}']
+    for raw in payloads:
+        calls = 0
+
+        def bad_handler(_req: httpx2.Request, body: bytes = raw) -> httpx2.Response:
+            nonlocal calls
+            calls += 1
+            return httpx2.Response(
+                200,
+                headers={"content-type": "application/json", "x-request-id": "req-malformed"},
+                content=body,
+            )
+
+        with Client(
+            "http://localhost:8080",
+            "semc_test",
+            retry=RetryPolicy(max_attempts=3, initial_backoff=0.001, max_backoff=0.005),
+            transport=httpx2.MockTransport(bad_handler),
+        ) as client:
+            for call_fn in (
+                lambda c=client: c.get(CACHE_ID, bundle_id="b1", question="Q?"),
+                lambda c=client: c.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A"),
+                lambda c=client: c.delete(CACHE_ID, bundle_id="b1", question="Q?"),
+                lambda c=client: c.list_regions(),
+                lambda c=client: c.list_bundles(CACHE_ID),
+                lambda c=client: c.bundle_versions(CACHE_ID, bundle_id="b1"),
+            ):
+                before = calls
+                with pytest.raises(SemcacheError) as exc:
+                    call_fn()
+                assert exc.value.kind == "internal"
+                assert exc.value.status == 500
+                if raw != b'{"wrong": 1}':
+                    assert exc.value.request_id == "req-malformed"
+                assert calls - before == 1
+
+    # get_or_set preserves produced answer when /set returns malformed 2xx JSON.
+    def gos_handler(req: httpx2.Request) -> httpx2.Response:
+        if req.url.path.endswith("/get"):
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [],
+                    "reason": "no_match",
+                },
+            )
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json", "x-request-id": "req-bad-set"},
+            content=b'{"not_valid": true}',
+        )
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(gos_handler),
+    ) as client:
+        res = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("kept-answer"),
+        )
+        assert isinstance(res, GetOrSetMiss)
+        assert res.answer == "kept-answer"
+        assert res.stored is False
+        assert res.store_error is not None
+        assert res.store_error.kind == "internal"
+        assert res.store_error.status == 500
+
+
+async def test_should_enforce_wall_clock_deadline_on_slow_drip_sync_and_async_streams() -> None:
+    import socket
+
+    # Sync real-socket slow-drip server: sends 1 byte every 30ms (never idle for 200ms).
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    stop_evt = threading.Event()
+
+    def serve_drip() -> None:
+        srv.settimeout(2.0)
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(2.0)
+            try:
+                _ = conn.recv(4096)
+                header = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 200\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                conn.sendall(header)
+                for _ in range(200):
+                    if stop_evt.is_set():
+                        break
+                    conn.sendall(b" ")
+                    time.sleep(0.03)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=serve_drip, daemon=True)
+    thread.start()
+    try:
+        t0 = time.monotonic()
+        with (
+            Client(
+                f"http://127.0.0.1:{port}",
+                "semc_test",
+                call_timeout=0.2,
+                get_timeout=0.2,
+                retry=RetryPolicy(max_attempts=1),
+            ) as client,
+            pytest.raises(SemcacheError) as exc,
+        ):
+            client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        elapsed = time.monotonic() - t0
+        assert exc.value.kind == "deadline_exceeded"
+        assert elapsed < 0.8
+    finally:
+        stop_evt.set()
+        srv.close()
+        thread.join(timeout=1.0)
+
+    # Async slow-drip stream must hit asyncio.timeout total wall-clock budget.
+    class _SlowAsyncStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(100):
+                yield b" "
+                await asyncio.sleep(0.03)
+
+    async def slow_async_handler(_req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            stream=_SlowAsyncStream(),
+        )
+
+    t1 = time.monotonic()
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        call_timeout=0.15,
+        get_timeout=0.15,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(slow_async_handler),
+    ) as aclient:
+        with pytest.raises(SemcacheError) as aexc:
+            await aclient.get(CACHE_ID, bundle_id="b1", question="Q?")
+    assert aexc.value.kind == "deadline_exceeded"
+    assert (time.monotonic() - t1) < 0.6

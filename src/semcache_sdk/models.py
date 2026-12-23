@@ -10,7 +10,7 @@ DEFAULT_ENDPOINT = "https://api.semcache.io"
 MatchedBy = Literal["exact_text", "meaning"]
 NoCandidatesReason = Literal["no_entries", "no_match"]
 
-_RETRYABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded"})
+_RETRYABLE_KINDS = frozenset({"unavailable", "rate_limited"})
 _DEGRADABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded"})
 
 

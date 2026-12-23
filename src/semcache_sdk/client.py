@@ -12,6 +12,7 @@ from typing import Any, Literal
 import httpx2
 
 from semcache_sdk._http import (
+    SYNC_DEADLINE,
     RegionEndpointCache,
     build_delete_payload,
     build_get_payload,
@@ -19,6 +20,7 @@ from semcache_sdk._http import (
     build_list_entries_payload,
     build_set_payload,
     compute_backoff,
+    decode_delete_response,
     decode_diff_response,
     decode_error_response,
     decode_get_response,
@@ -28,10 +30,12 @@ from semcache_sdk._http import (
     decode_regions_response,
     decode_set_response,
     decode_versions_response,
+    install_sync_deadline_backend,
     map_transport_error,
     normalize_cache_id,
     paginate_async,
     paginate_sync,
+    parse_json_bytes,
     resolve_endpoint,
     resolve_trusted_redirect_endpoint,
     validate_concurrency,
@@ -109,6 +113,8 @@ class Client:
             trust_env=not is_loopback,
             transport=transport,
         )
+        if transport is None:
+            install_sync_deadline_backend(self._http)
 
     @property
     def endpoint(self) -> str:
@@ -151,6 +157,7 @@ class Client:
         retryable: bool,
         timeout: float,
         cache_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
@@ -160,6 +167,9 @@ class Client:
             else self._base_url
         )
         followed_region_redirect = False
+        req_headers = (
+            {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+        )
 
         attempt = 1
         while attempt <= max_attempts:
@@ -171,17 +181,37 @@ class Client:
                     detail="request deadline exceeded",
                 )
             target = path if active_base_url == self._base_url else f"{active_base_url}{path}"
+            token = SYNC_DEADLINE.set(deadline)
             try:
-                if method == "GET":
-                    resp = self._http.get(target, timeout=remaining)
-                else:
-                    resp = self._http.post(target, json=payload, timeout=remaining)
+                stream_ctx = (
+                    self._http.stream("GET", target, headers=req_headers, timeout=remaining)
+                    if method == "GET"
+                    else self._http.stream(
+                        "POST", target, json=payload, headers=req_headers, timeout=remaining
+                    )
+                )
+                with stream_ctx as resp:
+                    chunks: list[bytes] = []
+                    for chunk in resp.iter_bytes():
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("request deadline exceeded while reading response")
+                        chunks.append(chunk)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("request deadline exceeded while reading response")
+                    raw_body = b"".join(chunks)
+                    if 200 <= resp.status_code < 300:
+                        return parse_json_bytes(
+                            raw_body,
+                            status=500,
+                            request_id=resp.headers.get("x-request-id"),
+                        )
+                    err = decode_error_response(resp, content=raw_body)
+            except SemcacheError:
+                raise
             except Exception as exc:
                 err = map_transport_error(exc)
-            else:
-                if 200 <= resp.status_code < 300:
-                    return decode_json_object(resp)
-                err = decode_error_response(resp)
+            finally:
+                SYNC_DEADLINE.reset(token)
 
             if (
                 err.kind == "wrong_region"
@@ -296,6 +326,7 @@ class Client:
             retryable=retryable,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
         return decode_set_response(data)
 
@@ -319,8 +350,9 @@ class Client:
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
-        return bool(data["deleted"])
+        return decode_delete_response(data)
 
     def delete_bundle(self, cache_id: str | uuid.UUID, *, bundle_id: str) -> bool:
         cid = normalize_cache_id(cache_id)
@@ -331,8 +363,9 @@ class Client:
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
-        return bool(data["deleted"])
+        return decode_delete_response(data)
 
     def delete_bundles(
         self,
@@ -722,6 +755,7 @@ class AsyncClient:
         retryable: bool,
         timeout: float,
         cache_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
@@ -731,6 +765,9 @@ class AsyncClient:
             else self._base_url
         )
         followed_region_redirect = False
+        req_headers = (
+            {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
+        )
 
         attempt = 1
         while attempt <= max_attempts:
@@ -743,10 +780,13 @@ class AsyncClient:
                 )
             target = path if active_base_url == self._base_url else f"{active_base_url}{path}"
             try:
-                if method == "GET":
-                    resp = await self._http.get(target, timeout=remaining)
-                else:
-                    resp = await self._http.post(target, json=payload, timeout=remaining)
+                async with asyncio.timeout(remaining):
+                    if method == "GET":
+                        resp = await self._http.get(target, headers=req_headers, timeout=remaining)
+                    else:
+                        resp = await self._http.post(
+                            target, json=payload, headers=req_headers, timeout=remaining
+                        )
             except Exception as exc:
                 err = map_transport_error(exc)
             else:
@@ -867,6 +907,7 @@ class AsyncClient:
             retryable=retryable,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
         return decode_set_response(data)
 
@@ -890,8 +931,9 @@ class AsyncClient:
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
-        return bool(data["deleted"])
+        return decode_delete_response(data)
 
     async def delete_bundle(self, cache_id: str | uuid.UUID, *, bundle_id: str) -> bool:
         cid = normalize_cache_id(cache_id)
@@ -902,8 +944,9 @@ class AsyncClient:
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
         )
-        return bool(data["deleted"])
+        return decode_delete_response(data)
 
     async def delete_bundles(
         self,
