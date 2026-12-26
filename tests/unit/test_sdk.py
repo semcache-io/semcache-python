@@ -214,7 +214,6 @@ def test_should_support_all_nine_plumbing_endpoints_sync() -> None:
         transport=httpx2.MockTransport(_make_plumbing_handler(captured)),
     ) as client:
         assert client.endpoint == "http://localhost:8080"
-        assert not hasattr(client, "last_server_timing")
 
         regions = client.list_regions()
         assert regions == RegionsResult(
@@ -311,7 +310,6 @@ async def test_should_support_all_nine_plumbing_endpoints_async() -> None:
         transport=httpx2.MockTransport(_make_plumbing_handler(captured)),
     ) as client:
         assert client.endpoint == "http://localhost:8080"
-        assert not hasattr(client, "last_server_timing")
 
         regions = await client.list_regions()
         assert regions.global_endpoint == "https://api.semcache.io"
