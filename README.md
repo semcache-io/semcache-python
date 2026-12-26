@@ -12,7 +12,7 @@ Official Python SDK for [Semcache](https://semcache.io) — semantic and exact c
 - **Porcelain handles** (`client.cache(...)` and `cache.bundle(...)`) with optional **observe-only shadow mode** (`mode="observe"`)
 - **Zero-extra-dependency integrations (`semcache_sdk.integrations`)** for OpenAI Responses & Chat Completions, Anthropic Messages, LangGraph / agent nodes & tools, and LlamaIndex query engines
 - **Graceful degradation** in `get_or_set` so cache outages never take down your LLM path
-- **Zero-knowledge client-side encryption** (`Keyring` with seamless key rotation)
+- **Client-side answer encryption** (AES-256-GCM via `Keyring` with seamless key rotation)
 
 ## Installation
 
@@ -222,7 +222,7 @@ cache.get_or_set(
 
 ## Client-Side Encryption
 
-For encrypted caches, answers are encrypted locally with client-side AES-256-GCM before leaving your application and decrypted locally on reads. Your encryption keys never leave your infrastructure.
+For encrypted caches, answers are encrypted locally with client-side answer encryption (AES-256-GCM) before leaving your application and decrypted locally on reads. Your encryption keys never leave your infrastructure. Semcache still sees question text, bundle IDs, versions, encrypted answer size, and a per-cache equality digest (used to check whether two answers in the same cache match without reading them).
 
 ```python
 import os

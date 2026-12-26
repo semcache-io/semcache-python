@@ -2291,3 +2291,56 @@ def test_should_reject_naive_datetime_expire_at_and_send_sdk_user_agent() -> Non
     assert len(seen_ua) == 1
     assert seen_ua[0] is not None
     assert seen_ua[0].startswith("semcache-python/")
+
+
+async def test_should_decode_unavailable_miss_reason_for_sync_and_async_get_and_diff() -> None:
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        if req.url.path.endswith("/diff"):
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "question": "Q?",
+                    "from": {"bundle_version": "v1", "reason": "unavailable"},
+                    "to": {"bundle_version": "v2", "reason": "no_match"},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "cache_id": CACHE_ID,
+                "encrypted": False,
+                "candidates": [],
+                "reason": "unavailable",
+            },
+        )
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        got = client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert got.candidates == ()
+        assert got.reason == "unavailable"
+
+        diff = client.diff(
+            CACHE_ID,
+            bundle_id="b1",
+            from_version="v1",
+            to_version="v2",
+            question="Q?",
+        )
+        assert diff.from_side.reason == "unavailable"
+        assert diff.to_side.reason == "no_match"
+        assert diff.answer_changed is None
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        agot = await aclient.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert agot.candidates == ()
+        assert agot.reason == "unavailable"

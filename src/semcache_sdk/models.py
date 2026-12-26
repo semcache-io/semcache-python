@@ -34,7 +34,7 @@ def sanitize_question(raw: str) -> str:
 
 CacheMode = Literal["active", "observe"]
 MatchedBy = Literal["exact_text", "meaning"]
-NoCandidatesReason = Literal["no_entries", "no_match"]
+NoCandidatesReason = Literal["no_entries", "no_match", "unavailable"]
 
 _RETRYABLE_KINDS = frozenset({"unavailable", "rate_limited"})
 _DEGRADABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded", "internal"})
