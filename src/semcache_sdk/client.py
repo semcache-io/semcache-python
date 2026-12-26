@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import inspect
 import logging
 import time
@@ -32,6 +33,7 @@ from semcache_sdk._http import (
     decode_regions_response,
     decode_set_response,
     decode_versions_response,
+    encode_json_payload,
     install_sync_deadline_backend,
     map_transport_error,
     normalize_cache_id,
@@ -47,6 +49,8 @@ from semcache_sdk.crypto import Keyring
 from semcache_sdk.handles import AsyncCacheHandle, CacheHandle
 from semcache_sdk.models import (
     DEFAULT_BUNDLE_VERSION,
+    INHERIT,
+    MAX_QUESTION_CHARS,
     AsyncOnObserveCallback,
     BundleSummaryRecord,
     BundleVersionRecord,
@@ -59,6 +63,7 @@ from semcache_sdk.models import (
     GetOrSetMiss,
     GetOrSetOutcome,
     GetResult,
+    InheritType,
     ListBundlesPage,
     ListEntriesResult,
     ObserveEvent,
@@ -69,11 +74,32 @@ from semcache_sdk.models import (
     SemcacheError,
     SetResult,
     resolve_expiry,
+    sanitize_question,
     validate_cache_mode,
     validate_positive_seconds,
 )
 
 logger = logging.getLogger("semcache_sdk")
+
+
+def _sdk_version() -> str:
+    try:
+        return importlib.metadata.version("semcache-sdk")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.4.0"
+
+
+_USER_AGENT = f"semcache-python/{_sdk_version()}"
+
+
+def _to_store_error(exc: Exception) -> SemcacheError:
+    if isinstance(exc, SemcacheError):
+        return exc
+    return SemcacheError(kind="invalid_input", status=400, detail=str(exc))
+
+
+def _is_blank_answer(answer: Any) -> bool:
+    return not isinstance(answer, str) or not answer.strip()
 
 
 def _safe_invoke_sync_observe(callback: OnObserveCallback | None, event: ObserveEvent) -> None:
@@ -100,7 +126,10 @@ async def _safe_invoke_async_observe(
 
 
 def _default_headers(api_key: str | None) -> dict[str, str]:
-    headers = {"accept": "application/json"}
+    headers = {
+        "accept": "application/json",
+        "user-agent": _USER_AGENT,
+    }
     if api_key:
         headers["authorization"] = f"Bearer {api_key}"
     return headers
@@ -169,7 +198,7 @@ class Client:
         self,
         cache_id: str | uuid.UUID,
         *,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: OnObserveCallback | None = None,
@@ -195,6 +224,9 @@ class Client:
         cache_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        body_bytes: bytes | None = (
+            encode_json_payload(payload) if method == "POST" and payload is not None else None
+        )
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
         active_base_url = (
@@ -203,9 +235,12 @@ class Client:
             else self._base_url
         )
         followed_region_redirect = False
-        req_headers = (
-            {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
-        )
+        req_headers: dict[str, str] = {}
+        if body_bytes is not None:
+            req_headers["content-type"] = "application/json"
+        if idempotency_key is not None:
+            req_headers["Idempotency-Key"] = idempotency_key
+        extra_headers = req_headers or None
 
         attempt = 1
         while attempt <= max_attempts:
@@ -220,10 +255,14 @@ class Client:
             token = SYNC_DEADLINE.set(deadline)
             try:
                 stream_ctx = (
-                    self._http.stream("GET", target, headers=req_headers, timeout=remaining)
+                    self._http.stream("GET", target, headers=extra_headers, timeout=remaining)
                     if method == "GET"
                     else self._http.stream(
-                        "POST", target, json=payload, headers=req_headers, timeout=remaining
+                        "POST",
+                        target,
+                        content=body_bytes,
+                        headers=extra_headers,
+                        timeout=remaining,
                     )
                 )
                 with stream_ctx as resp:
@@ -297,11 +336,11 @@ class Client:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
     ) -> GetResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload = build_get_payload(
             bundle_id=bundle_id,
             bundle_version=bundle_version,
@@ -338,10 +377,12 @@ class Client:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
+        _timeout: float | None = None,
+        _allow_retry: bool = True,
     ) -> SetResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload, retryable = build_set_payload(
             cache_id=cid,
             bundle_id=bundle_id,
@@ -359,8 +400,8 @@ class Client:
             "POST",
             f"/v1/caches/{cid}/set",
             payload,
-            retryable=retryable,
-            timeout=self._call_timeout,
+            retryable=_allow_retry and retryable,
+            timeout=self._call_timeout if _timeout is None else _timeout,
             cache_id=cid,
             idempotency_key=str(uuid.uuid4()),
         )
@@ -479,10 +520,10 @@ class Client:
         limit: int | None = 50,
         cursor: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> ListEntriesResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload = build_list_entries_payload(
             bundle_id=bundle_id,
             bundle_version=bundle_version,
@@ -501,7 +542,12 @@ class Client:
             timeout=self._call_timeout,
             cache_id=cid,
         )
-        return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
+        return decode_list_entries_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            include_answers=include_answers,
+        )
 
     def iter_entries(
         self,
@@ -515,7 +561,7 @@ class Client:
         page_size: int | None = None,
         cursor: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> Iterator[EntryRecord]:
         cid = normalize_cache_id(cache_id)
         validate_page_size(page_size)
@@ -597,15 +643,15 @@ class Client:
         from_version: str,
         to_version: str,
         question: str,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> DiffResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload: dict[str, Any] = {
             "bundle_id": bundle_id,
             "from_version": from_version,
             "to_version": to_version,
-            "question": question,
+            "question": sanitize_question(question),
         }
         data = self._request_json(
             "POST",
@@ -633,13 +679,18 @@ class Client:
         produce: Callable[[], ProducedAnswer],
         bundle_version: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: OnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
+        clean_question = sanitize_question(question)
+        if len(clean_question) > MAX_QUESTION_CHARS:
+            produced = produce()
+            return GetOrSetMiss(answer=produced.answer, stored=False, degraded=False)
+
         if effective_mode == "observe":
             cid = normalize_cache_id(cache_id)
             effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
@@ -651,7 +702,7 @@ class Client:
                     cid,
                     bundle_id=bundle_id,
                     bundle_version=bundle_version,
-                    question=question,
+                    question=clean_question,
                     k=1,
                     consistent=consistent,
                     keyring=keyring,
@@ -670,7 +721,7 @@ class Client:
                     cache_id=cid,
                     bundle_id=bundle_id,
                     bundle_version=effective_version,
-                    question=question,
+                    question=clean_question,
                     hit=False,
                     live_answer=produced.answer,
                     stored=False,
@@ -692,7 +743,7 @@ class Client:
                     cache_id=cid,
                     bundle_id=bundle_id,
                     bundle_version=effective_version,
-                    question=question,
+                    question=clean_question,
                     hit=True,
                     live_answer=produced.answer,
                     cached_answer=shadow_candidate.answer,
@@ -717,35 +768,37 @@ class Client:
             revision: int | None = None
             etag: str | None = None
             store_error: SemcacheError | None = None
-            if produced.cacheable:
-                expire_in_seconds, expire_at = resolve_expiry(
-                    produced.expire_in_seconds,
-                    produced.expire_at,
-                    default_expire_in_seconds,
-                )
+            if produced.cacheable and not _is_blank_answer(produced.answer):
                 try:
+                    expire_in_seconds, expire_at = resolve_expiry(
+                        produced.expire_in_seconds,
+                        produced.expire_at,
+                        default_expire_in_seconds,
+                    )
                     set_res = self.set(
                         cid,
                         bundle_id=bundle_id,
                         bundle_version=bundle_version,
-                        question=question,
+                        question=clean_question,
                         answer=produced.answer,
                         expire_in_seconds=expire_in_seconds,
                         expire_at=expire_at,
                         keyring=keyring,
+                        _timeout=self._get_timeout,
+                        _allow_retry=False,
                     )
                     stored = set_res.stored
                     revision = set_res.revision
                     etag = set_res.etag
-                except SemcacheError as err:
-                    logger.warning("observe-mode best-effort set failed: %s", err)
-                    store_error = err
+                except Exception as exc:
+                    logger.warning("observe-mode best-effort set failed: %s", exc)
+                    store_error = _to_store_error(exc)
 
             event = ObserveEvent(
                 cache_id=cid,
                 bundle_id=bundle_id,
                 bundle_version=effective_version,
-                question=question,
+                question=clean_question,
                 hit=False,
                 live_answer=produced.answer,
                 stored=stored,
@@ -772,7 +825,7 @@ class Client:
                 cache_id,
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
-                question=question,
+                question=clean_question,
                 k=1,
                 consistent=consistent,
                 keyring=keyring,
@@ -795,7 +848,11 @@ class Client:
             degrade_error = err
 
         produced = produce()
-        if degrade_error is not None or not produced.cacheable:
+        if (
+            degrade_error is not None
+            or not produced.cacheable
+            or _is_blank_answer(produced.answer)
+        ):
             return GetOrSetMiss(
                 answer=produced.answer,
                 stored=False,
@@ -803,32 +860,34 @@ class Client:
                 degrade_error=degrade_error,
             )
 
-        expire_in_seconds, expire_at = resolve_expiry(
-            produced.expire_in_seconds,
-            produced.expire_at,
-            default_expire_in_seconds,
-        )
         stored = False
         revision: int | None = None
         etag: str | None = None
         store_error: SemcacheError | None = None
         try:
+            expire_in_seconds, expire_at = resolve_expiry(
+                produced.expire_in_seconds,
+                produced.expire_at,
+                default_expire_in_seconds,
+            )
             set_res = self.set(
                 cache_id,
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
-                question=question,
+                question=clean_question,
                 answer=produced.answer,
                 expire_in_seconds=expire_in_seconds,
                 expire_at=expire_at,
                 keyring=keyring,
+                _timeout=self._get_timeout,
+                _allow_retry=False,
             )
             stored = set_res.stored
             revision = set_res.revision
             etag = set_res.etag
-        except SemcacheError as err:
-            logger.warning("get_or_set best-effort set failed: %s", err)
-            store_error = err
+        except Exception as exc:
+            logger.warning("get_or_set best-effort set failed: %s", exc)
+            store_error = _to_store_error(exc)
         return GetOrSetMiss(
             answer=produced.answer,
             stored=stored,
@@ -900,7 +959,7 @@ class AsyncClient:
         self,
         cache_id: str | uuid.UUID,
         *,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: AsyncOnObserveCallback | None = None,
@@ -926,6 +985,9 @@ class AsyncClient:
         cache_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        body_bytes: bytes | None = (
+            encode_json_payload(payload) if method == "POST" and payload is not None else None
+        )
         deadline = time.monotonic() + timeout
         max_attempts = self._retry.max_attempts if retryable else 1
         active_base_url = (
@@ -934,9 +996,12 @@ class AsyncClient:
             else self._base_url
         )
         followed_region_redirect = False
-        req_headers = (
-            {"Idempotency-Key": idempotency_key} if idempotency_key is not None else None
-        )
+        req_headers: dict[str, str] = {}
+        if body_bytes is not None:
+            req_headers["content-type"] = "application/json"
+        if idempotency_key is not None:
+            req_headers["Idempotency-Key"] = idempotency_key
+        extra_headers = req_headers or None
 
         attempt = 1
         while attempt <= max_attempts:
@@ -951,10 +1016,15 @@ class AsyncClient:
             try:
                 async with asyncio.timeout(remaining):
                     if method == "GET":
-                        resp = await self._http.get(target, headers=req_headers, timeout=remaining)
+                        resp = await self._http.get(
+                            target, headers=extra_headers, timeout=remaining
+                        )
                     else:
                         resp = await self._http.post(
-                            target, json=payload, headers=req_headers, timeout=remaining
+                            target,
+                            content=body_bytes,
+                            headers=extra_headers,
+                            timeout=remaining,
                         )
             except Exception as exc:
                 err = map_transport_error(exc)
@@ -1011,11 +1081,11 @@ class AsyncClient:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
     ) -> GetResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload = build_get_payload(
             bundle_id=bundle_id,
             bundle_version=bundle_version,
@@ -1052,10 +1122,12 @@ class AsyncClient:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
+        _timeout: float | None = None,
+        _allow_retry: bool = True,
     ) -> SetResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload, retryable = build_set_payload(
             cache_id=cid,
             bundle_id=bundle_id,
@@ -1073,8 +1145,8 @@ class AsyncClient:
             "POST",
             f"/v1/caches/{cid}/set",
             payload,
-            retryable=retryable,
-            timeout=self._call_timeout,
+            retryable=_allow_retry and retryable,
+            timeout=self._call_timeout if _timeout is None else _timeout,
             cache_id=cid,
             idempotency_key=str(uuid.uuid4()),
         )
@@ -1195,10 +1267,10 @@ class AsyncClient:
         limit: int | None = 50,
         cursor: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> ListEntriesResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload = build_list_entries_payload(
             bundle_id=bundle_id,
             bundle_version=bundle_version,
@@ -1217,7 +1289,12 @@ class AsyncClient:
             timeout=self._call_timeout,
             cache_id=cid,
         )
-        return decode_list_entries_response(data, keyring=effective_keyring, cache_id=cid)
+        return decode_list_entries_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            include_answers=include_answers,
+        )
 
     def iter_entries(
         self,
@@ -1231,7 +1308,7 @@ class AsyncClient:
         page_size: int | None = None,
         cursor: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> AsyncIterator[EntryRecord]:
         cid = normalize_cache_id(cache_id)
         validate_page_size(page_size)
@@ -1313,15 +1390,15 @@ class AsyncClient:
         from_version: str,
         to_version: str,
         question: str,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
     ) -> DiffResult:
         cid = normalize_cache_id(cache_id)
-        effective_keyring = self._keyring if keyring is None else keyring
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
         payload: dict[str, Any] = {
             "bundle_id": bundle_id,
             "from_version": from_version,
             "to_version": to_version,
-            "question": question,
+            "question": sanitize_question(question),
         }
         data = await self._request_json(
             "POST",
@@ -1349,13 +1426,18 @@ class AsyncClient:
         produce: Callable[[], Awaitable[ProducedAnswer]],
         bundle_version: str | None = None,
         consistent: bool = False,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: AsyncOnObserveCallback | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
+        clean_question = sanitize_question(question)
+        if len(clean_question) > MAX_QUESTION_CHARS:
+            produced = await produce()
+            return GetOrSetMiss(answer=produced.answer, stored=False, degraded=False)
+
         if effective_mode == "observe":
             cid = normalize_cache_id(cache_id)
             effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
@@ -1367,7 +1449,7 @@ class AsyncClient:
                         cid,
                         bundle_id=bundle_id,
                         bundle_version=bundle_version,
-                        question=question,
+                        question=clean_question,
                         k=1,
                         consistent=consistent,
                         keyring=keyring,
@@ -1396,7 +1478,7 @@ class AsyncClient:
                     cache_id=cid,
                     bundle_id=bundle_id,
                     bundle_version=effective_version,
-                    question=question,
+                    question=clean_question,
                     hit=False,
                     live_answer=produced.answer,
                     stored=False,
@@ -1418,7 +1500,7 @@ class AsyncClient:
                     cache_id=cid,
                     bundle_id=bundle_id,
                     bundle_version=effective_version,
-                    question=question,
+                    question=clean_question,
                     hit=True,
                     live_answer=produced.answer,
                     cached_answer=shadow_candidate.answer,
@@ -1443,35 +1525,37 @@ class AsyncClient:
             revision: int | None = None
             etag: str | None = None
             store_error: SemcacheError | None = None
-            if produced.cacheable:
-                expire_in_seconds, expire_at = resolve_expiry(
-                    produced.expire_in_seconds,
-                    produced.expire_at,
-                    default_expire_in_seconds,
-                )
+            if produced.cacheable and not _is_blank_answer(produced.answer):
                 try:
+                    expire_in_seconds, expire_at = resolve_expiry(
+                        produced.expire_in_seconds,
+                        produced.expire_at,
+                        default_expire_in_seconds,
+                    )
                     set_res = await self.set(
                         cid,
                         bundle_id=bundle_id,
                         bundle_version=bundle_version,
-                        question=question,
+                        question=clean_question,
                         answer=produced.answer,
                         expire_in_seconds=expire_in_seconds,
                         expire_at=expire_at,
                         keyring=keyring,
+                        _timeout=self._get_timeout,
+                        _allow_retry=False,
                     )
                     stored = set_res.stored
                     revision = set_res.revision
                     etag = set_res.etag
-                except SemcacheError as err:
-                    logger.warning("observe-mode best-effort async set failed: %s", err)
-                    store_error = err
+                except Exception as exc:
+                    logger.warning("observe-mode best-effort async set failed: %s", exc)
+                    store_error = _to_store_error(exc)
 
             event = ObserveEvent(
                 cache_id=cid,
                 bundle_id=bundle_id,
                 bundle_version=effective_version,
-                question=question,
+                question=clean_question,
                 hit=False,
                 live_answer=produced.answer,
                 stored=stored,
@@ -1498,7 +1582,7 @@ class AsyncClient:
                 cache_id,
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
-                question=question,
+                question=clean_question,
                 k=1,
                 consistent=consistent,
                 keyring=keyring,
@@ -1521,7 +1605,11 @@ class AsyncClient:
             degrade_error = err
 
         produced = await produce()
-        if degrade_error is not None or not produced.cacheable:
+        if (
+            degrade_error is not None
+            or not produced.cacheable
+            or _is_blank_answer(produced.answer)
+        ):
             return GetOrSetMiss(
                 answer=produced.answer,
                 stored=False,
@@ -1529,32 +1617,34 @@ class AsyncClient:
                 degrade_error=degrade_error,
             )
 
-        expire_in_seconds, expire_at = resolve_expiry(
-            produced.expire_in_seconds,
-            produced.expire_at,
-            default_expire_in_seconds,
-        )
         stored = False
         revision: int | None = None
         etag: str | None = None
         store_error: SemcacheError | None = None
         try:
+            expire_in_seconds, expire_at = resolve_expiry(
+                produced.expire_in_seconds,
+                produced.expire_at,
+                default_expire_in_seconds,
+            )
             set_res = await self.set(
                 cache_id,
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
-                question=question,
+                question=clean_question,
                 answer=produced.answer,
                 expire_in_seconds=expire_in_seconds,
                 expire_at=expire_at,
                 keyring=keyring,
+                _timeout=self._get_timeout,
+                _allow_retry=False,
             )
             stored = set_res.stored
             revision = set_res.revision
             etag = set_res.etag
-        except SemcacheError as err:
-            logger.warning("get_or_set best-effort set failed: %s", err)
-            store_error = err
+        except Exception as exc:
+            logger.warning("get_or_set best-effort set failed: %s", exc)
+            store_error = _to_store_error(exc)
         return GetOrSetMiss(
             answer=produced.answer,
             stored=stored,

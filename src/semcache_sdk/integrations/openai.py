@@ -77,6 +77,24 @@ def _reject_streaming(kwargs: dict[str, Any]) -> None:
         )
 
 
+_CACHEABLE_RESPONSE_ITEM_TYPES = frozenset({"message", "reasoning"})
+_CACHEABLE_MESSAGE_PART_TYPES = frozenset({"output_text", "text"})
+
+
+def _is_cacheable_response_item(item: Any) -> bool:
+    item_type = getattr(item, "type", None)
+    if item_type not in _CACHEABLE_RESPONSE_ITEM_TYPES:
+        return False
+    if item_type == "message":
+        parts = getattr(item, "content", None)
+        if parts:
+            for part in parts:
+                part_type = getattr(part, "type", None)
+                if part_type is not None and part_type not in _CACHEABLE_MESSAGE_PART_TYPES:
+                    return False
+    return True
+
+
 def _extract_responses_answer(
     resp: Any,
     *,
@@ -88,12 +106,9 @@ def _extract_responses_answer(
         text = ""
     status = getattr(resp, "status", None)
     output_items: Sequence[Any] = getattr(resp, "output", ()) or ()
-    has_non_message_call = any(
-        getattr(item, "type", None) in {"function_call", "computer_call", "mcp_call"}
-        for item in output_items
-    )
+    all_items_safe = all(_is_cacheable_response_item(item) for item in output_items)
     ok_status = status is None or status == "completed"
-    is_cacheable = ok_status and not has_non_message_call and bool(text.strip())
+    is_cacheable = ok_status and all_items_safe and bool(text.strip())
     return ProducedAnswer(
         answer=text,
         cacheable=is_cacheable,

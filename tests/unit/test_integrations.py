@@ -7,18 +7,20 @@ from typing import Any
 import httpx2
 import pytest
 
-from semcache_sdk import AsyncClient, Client, Keyring, ObserveEvent
+from semcache_sdk import AsyncClient, Client, Keyring, ObserveEvent, ProducedAnswer
 from semcache_sdk.integrations import (
     AsyncSemcacheQueryEngine,
     SemcacheQueryEngine,
     async_cached_anthropic_message,
     async_cached_openai_chat,
     async_cached_openai_response,
+    async_cached_qa,
     async_semcache_node,
     async_semcache_tool,
     cached_anthropic_message,
     cached_openai_chat,
     cached_openai_response,
+    cached_qa,
     semcache_node,
     semcache_tool,
 )
@@ -542,3 +544,223 @@ def test_should_wrap_sync_llamaindex_query_engine_with_versioning() -> None:
         assert r3.cached.hit is False
         assert str(r3) == "RAG answer #2"
         assert raw_engine.calls == 2
+
+
+def test_should_allowlist_openai_responses_items_and_ignore_anthropic_thinking() -> None:
+    transport, recorded = _make_mock_transport()
+
+    class _EdgeOpenAI:
+        def __init__(self, output: list[Any], output_text: str = "answer") -> None:
+            self._output = output
+            self._output_text = output_text
+            self.responses = _SyncCallableAPI(self._create)
+
+        def _create(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                output_text=self._output_text,
+                status="completed",
+                output=self._output,
+            )
+
+    class _ThinkingAnthropic:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.messages = _SyncCallableAPI(self._create)
+
+        def _create(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[
+                    SimpleNamespace(type="thinking", thinking="internal chain"),
+                    SimpleNamespace(type="redacted_thinking", data="redacted"),
+                    SimpleNamespace(type="text", text=f"Final thought #{self.calls}"),
+                ],
+            )
+
+    with Client(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as client:
+        # Unknown tool/side-effect items and refusal parts must NOT be cached.
+        for bad_output in (
+            [SimpleNamespace(type="custom_tool_call"), SimpleNamespace(type="message")],
+            [SimpleNamespace(type="local_shell_call"), SimpleNamespace(type="message")],
+            [
+                SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="refusal", refusal="cannot comply")],
+                )
+            ],
+        ):
+            oai = _EdgeOpenAI(bad_output, output_text="not-cacheable")
+            res = cached_openai_response(
+                client.cache(CACHE_ID).bundle("edge-oai", "v1"),
+                oai,
+                question="Q?",
+                model="gpt-5-mini",
+                input="Q?",
+            )
+            assert res.stored is False
+
+        # Reasoning + message with output_text IS cacheable.
+        good_oai = _EdgeOpenAI(
+            [
+                SimpleNamespace(type="reasoning"),
+                SimpleNamespace(
+                    type="message",
+                    content=[SimpleNamespace(type="output_text", text="reasoned answer")],
+                ),
+            ],
+            output_text="reasoned answer",
+        )
+        good_res = cached_openai_response(
+            client.cache(CACHE_ID).bundle("edge-oai-ok", "v1"),
+            good_oai,
+            question="Q?",
+            model="gpt-5-mini",
+            input="Q?",
+        )
+        assert good_res.stored is True
+        assert good_res.answer == "reasoned answer"
+
+        # Anthropic extended thinking blocks are ignored so final text is cached.
+        ant = _ThinkingAnthropic()
+        ant_bundle = client.cache(CACHE_ID).bundle("ant-think", "v1")
+        a1 = cached_anthropic_message(
+            ant_bundle,
+            ant,
+            question="Explain?",
+            model="claude-sonnet-4-6",
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Explain?"}],
+        )
+        a2 = cached_anthropic_message(
+            ant_bundle,
+            ant,
+            question="Explain?",
+            model="claude-sonnet-4-6",
+            max_tokens=256,
+            messages=[{"role": "user", "content": "Explain?"}],
+        )
+        assert a1.stored is True
+        assert a1.answer == "Final thought #1"
+        assert a2.hit is True
+        assert a2.answer == "Final thought #1"
+        assert ant.calls == 1
+        assert any(op == "set" and b["bundle_id"] == "ant-think" for op, b in recorded)
+
+
+@pytest.mark.asyncio
+async def test_should_propagate_caller_expiry_and_guard_langgraph_and_llamaindex_edges() -> None:
+    transport, recorded = _make_mock_transport()
+
+    with Client(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as client:
+        bundle = client.cache(CACHE_ID).bundle("ttl-test", "v1")
+
+        # Caller expire_in_seconds propagates onto ProducedAnswer when unset.
+        res_default = cached_qa(
+            bundle,
+            question="Q-ttl?",
+            produce=lambda: ProducedAnswer("from-produced"),
+            expire_in_seconds=600,
+        )
+        assert res_default.stored is True
+        assert recorded[-1][0] == "set"
+        assert recorded[-1][1]["expire_in_seconds"] == 600
+
+        # Explicit ProducedAnswer TTL wins over caller TTL.
+        res_override = cached_qa(
+            client.cache(CACHE_ID).bundle("ttl-override", "v1"),
+            question="Q-override?",
+            produce=lambda: ProducedAnswer("from-override", expire_in_seconds=120),
+            expire_in_seconds=600,
+        )
+        assert res_override.stored is True
+        assert recorded[-1][1]["expire_in_seconds"] == 120
+
+        # semcache_tool propagates expire_in_seconds even when returning ProducedAnswer.
+        def _my_tool(q: str) -> str:
+            """Lookup docs."""
+            return f"ans:{q}"
+
+        wrapped_tool = semcache_tool(
+            client.cache(CACHE_ID).bundle("tool-ttl", "v1"),
+            _my_tool,
+            expire_in_seconds=300,
+        )
+        assert wrapped_tool.__name__ == "_my_tool"
+        assert wrapped_tool.__doc__ == "Lookup docs."
+        assert wrapped_tool("ping") == "ans:ping"
+        assert recorded[-1][1]["expire_in_seconds"] == 300
+
+        # semcache_node preserves __name__/__doc__ and handles None return safely.
+        def _none_node(state: dict[str, Any]) -> Any:
+            """Return nothing."""
+            return None
+
+        wrapped_none = semcache_node(client.cache(CACHE_ID).bundle("none-node", "v1"), _none_node)
+        assert wrapped_none.__name__ == "_none_node"
+        assert wrapped_none.__doc__ == "Return nothing."
+        before_sets = sum(1 for op, _ in recorded if op == "set")
+        assert wrapped_none({"question": "Q-none?"}) is None
+        assert sum(1 for op, _ in recorded if op == "set") == before_sets
+
+        # LlamaIndex None / response=None returns "" instead of "None" and is not stored.
+        class _NoneEngine:
+            def __init__(self, ret: Any) -> None:
+                self._ret = ret
+
+            def query(self, str_or_query_bundle: Any) -> Any:
+                _ = str_or_query_bundle
+                return self._ret
+
+        for ret_val in (None, SimpleNamespace(response=None)):
+            eng = SemcacheQueryEngine(
+                _NoneEngine(ret_val),
+                client.cache(CACHE_ID).bundle("llama-none", "v1"),
+            )
+            before_sets = sum(1 for op, _ in recorded if op == "set")
+            out = eng.query("Empty?")
+            assert str(out) == ""
+            assert out.cached.stored is False
+            assert sum(1 for op, _ in recorded if op == "set") == before_sets
+
+    async with AsyncClient(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as aclient:
+        abundle = aclient.cache(CACHE_ID).bundle("async-ttl", "v1")
+
+        async def _aprod() -> ProducedAnswer:
+            return ProducedAnswer("async-produced")
+
+        ares = await async_cached_qa(
+            abundle,
+            question="Q-async-ttl?",
+            produce=_aprod,
+            expire_in_seconds=450,
+        )
+        assert ares.stored is True
+        assert recorded[-1][1]["expire_in_seconds"] == 450
+
+        async def _async_none_node(state: dict[str, Any]) -> Any:
+            """Async none node."""
+            return None
+
+        awrapped_node = async_semcache_node(
+            aclient.cache(CACHE_ID).bundle("async-none", "v1"), _async_none_node
+        )
+        assert awrapped_node.__name__ == "_async_none_node"
+        assert awrapped_node.__doc__ == "Async none node."
+        assert await awrapped_node({"question": "Q?"}) is None
+
+        async def _async_tool(q: str) -> str:
+            """Async tool doc."""
+            return f"a:{q}"
+
+        awrapped_tool = async_semcache_tool(
+            aclient.cache(CACHE_ID).bundle("async-tool-doc", "v1"), _async_tool
+        )
+        assert awrapped_tool.__name__ == "_async_tool"
+        assert awrapped_tool.__doc__ == "Async tool doc."

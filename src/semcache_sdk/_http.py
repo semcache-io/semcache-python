@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import email.utils
+import ipaddress
 import json
 import logging
 import random
@@ -39,6 +40,7 @@ from semcache_sdk.models import (
     RetryPolicy,
     SemcacheError,
     SetResult,
+    sanitize_question,
     validate_expiry_options,
 )
 
@@ -174,12 +176,24 @@ def install_sync_deadline_backend(http_client: httpx2.Client) -> None:
             _wrap_transport_pool(mounted)
 
 
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    lower = hostname.lower()
+    if lower == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(lower).is_loopback
+    except ValueError:
+        return False
+
+
 def validate_endpoint(endpoint: str) -> tuple[str, bool]:
     trimmed = endpoint.strip().rstrip("/")
     parsed = urlparse(trimmed)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"invalid endpoint '{endpoint}': expected http:// or https:// URL")
-    is_loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    is_loopback = _is_loopback_host(parsed.hostname)
     return trimmed, is_loopback
 
 
@@ -197,10 +211,6 @@ def _is_valid_region_slug(slug: str) -> bool:
         and all(ch.isascii() and (ch.islower() or ch.isdigit() or ch == "-") for ch in slug)
         and "--" not in slug
     )
-
-
-def _is_loopback_host(hostname: str | None) -> bool:
-    return (hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
 
 
 def _trusted_region_apex(hostname: str | None) -> str | None:
@@ -499,6 +509,36 @@ def decode_regions_response(data: dict[str, Any]) -> RegionsResult:
         raise _decode_error("regions", exc) from exc
 
 
+def encode_json_payload(payload: dict[str, Any]) -> bytes:
+    """Serialize a JSON request body to UTF-8 bytes, failing fast on unencodable input."""
+    try:
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, TypeError, ValueError) as exc:
+        raise SemcacheError(
+            kind="invalid_input",
+            status=400,
+            detail=f"invalid JSON request payload: {exc}",
+        ) from exc
+
+
+def _check_encryption_contract(*, resp_encrypted: bool, has_keyring: bool) -> None:
+    if resp_encrypted and not has_keyring:
+        raise SemcacheError(
+            kind="invalid_input",
+            status=400,
+            detail="cache is encrypted, but no encryption keyring is configured",
+        )
+    if not resp_encrypted and has_keyring:
+        raise SemcacheError(
+            kind="invalid_input",
+            status=400,
+            detail=(
+                "encryption keyring is configured, but server returned a plaintext response; "
+                "pass keyring=None to opt out for plaintext caches"
+            ),
+        )
+
+
 def build_get_payload(
     *,
     bundle_id: str,
@@ -509,7 +549,7 @@ def build_get_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "bundle_id": bundle_id,
-        "question": question,
+        "question": sanitize_question(question),
     }
     if bundle_version is not None:
         payload["bundle_version"] = bundle_version
@@ -534,6 +574,14 @@ def build_set_payload(
     expire_in_seconds: int | None,
     expire_at: datetime | str | None,
 ) -> tuple[dict[str, Any], bool]:
+    raw_answer: Any = answer
+    if not isinstance(raw_answer, str):
+        raise SemcacheError(
+            kind="invalid_input",
+            status=400,
+            detail="answer must be a string",
+            fields={"answer": "must be a string"},
+        )
     validate_set_options(
         only_if_new=only_if_new,
         if_match=if_match,
@@ -542,7 +590,8 @@ def build_set_payload(
         expire_at=expire_at,
     )
 
-    wire_answer = answer
+    clean_question = sanitize_question(question)
+    wire_answer = raw_answer
     answer_encrypted: bool | None = None
     effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
     if keyring is not None:
@@ -551,15 +600,15 @@ def build_set_payload(
             cache_id,
             bundle_id,
             effective_version,
-            question,
-            answer,
+            clean_question,
+            raw_answer,
         )
         wire_answer = base64.b64encode(encrypted_payload).decode("ascii")
         answer_encrypted = True
 
     payload: dict[str, Any] = {
         "bundle_id": bundle_id,
-        "question": question,
+        "question": clean_question,
         "answer": wire_answer,
     }
     if bundle_version is not None:
@@ -591,7 +640,7 @@ def build_delete_payload(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "bundle_id": bundle_id,
-        "question": question,
+        "question": sanitize_question(question),
     }
     if bundle_version is not None:
         payload["bundle_version"] = bundle_version
@@ -670,6 +719,7 @@ def decode_get_response(
 ) -> GetResult:
     try:
         encrypted = bool(data["encrypted"])
+        _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
         effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
         candidates: list[Candidate] = []
         for raw_cand in _require_list(data["candidates"], "candidates"):
@@ -690,6 +740,8 @@ def decode_get_response(
             candidates=tuple(candidates),
             reason=cast(NoCandidatesReason, str(reason_raw)) if reason_raw is not None else None,
         )
+    except SemcacheError:
+        raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("get", exc) from exc
 
@@ -750,6 +802,7 @@ def decode_diff_response(
 ) -> DiffResult:
     try:
         encrypted = bool(data["encrypted"])
+        _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
 
         def _side(raw_side: dict[str, Any], ver: str) -> DiffSide:
             raw_cand = raw_side.get("candidate")
@@ -797,6 +850,8 @@ def decode_diff_response(
             to_side=to_side,
             answer_changed=answer_changed,
         )
+    except SemcacheError:
+        raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("diff", exc) from exc
 
@@ -837,11 +892,19 @@ def decode_list_entries_response(
     *,
     keyring: Keyring | None,
     cache_id: str,
+    include_answers: bool = False,
 ) -> ListEntriesResult:
     try:
         encrypted = bool(data["encrypted"])
+        raw_items = _require_list(data["items"], "items")
+        has_answer = include_answers or any(
+            isinstance(raw_item, dict) and cast(dict[str, Any], raw_item).get("answer") is not None
+            for raw_item in raw_items
+        )
+        if has_answer:
+            _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
         items: list[EntryRecord] = []
-        for raw_item in _require_list(data["items"], "items"):
+        for raw_item in raw_items:
             raw = _require_dict(raw_item, "items[]")
             bid = str(raw["bundle_id"])
             bver = str(raw["bundle_version"])
@@ -880,6 +943,8 @@ def decode_list_entries_response(
             items=tuple(items),
             next_cursor=str(nc) if nc is not None else None,
         )
+    except SemcacheError:
+        raise
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("entries", exc) from exc
 

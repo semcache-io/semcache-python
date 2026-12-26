@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 
 from semcache_sdk.handles import (
     AsyncBundleHandle,
@@ -20,6 +21,7 @@ from semcache_sdk.models import (
     OnObserveCallback,
     ProducedAnswer,
     SemcacheError,
+    validate_expiry_options,
 )
 
 
@@ -101,6 +103,34 @@ def resolve_async_bundle(
     return target.bundle(bundle_id, bundle_version)
 
 
+def _normalize_produced(
+    raw: str | ProducedAnswer,
+    *,
+    expire_in_seconds: int | None,
+    expire_at: datetime | str | None,
+) -> ProducedAnswer:
+    if isinstance(raw, ProducedAnswer):
+        ans_val: Any = raw.answer
+        is_blank = not isinstance(ans_val, str) or not ans_val.strip()
+        updates: dict[str, Any] = {}
+        if is_blank and raw.cacheable:
+            updates["cacheable"] = False
+        if raw.expire_in_seconds is None and raw.expire_at is None:
+            if expire_in_seconds is not None:
+                updates["expire_in_seconds"] = expire_in_seconds
+            elif expire_at is not None:
+                updates["expire_at"] = expire_at
+        return replace(raw, **updates) if updates else raw
+    ans_raw: Any = raw
+    is_non_blank = isinstance(ans_raw, str) and bool(ans_raw.strip())
+    return ProducedAnswer(
+        answer=raw,
+        cacheable=is_non_blank,
+        expire_in_seconds=expire_in_seconds,
+        expire_at=expire_at,
+    )
+
+
 def cached_qa(
     target: CacheHandle | BundleHandle,
     *,
@@ -116,6 +146,7 @@ def cached_qa(
     on_observe: OnObserveCallback | None = None,
 ) -> CachedAnswer:
     """Wrap any synchronous LLM or RAG callable with bundle-scoped Semcache caching."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     if not cacheable:
         raw = produce()
         ans = raw.answer if isinstance(raw, ProducedAnswer) else raw
@@ -124,12 +155,8 @@ def cached_qa(
     bundle = resolve_sync_bundle(target, bundle_id=bundle_id, bundle_version=bundle_version)
 
     def _produce() -> ProducedAnswer:
-        raw = produce()
-        if isinstance(raw, ProducedAnswer):
-            return raw
-        return ProducedAnswer(
-            answer=raw,
-            cacheable=bool(raw.strip()),
+        return _normalize_produced(
+            produce(),
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
@@ -159,6 +186,7 @@ async def async_cached_qa(
     on_observe: AsyncOnObserveCallback | None = None,
 ) -> CachedAnswer:
     """Wrap any asynchronous LLM or RAG callable with bundle-scoped Semcache caching."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     if not cacheable:
         raw = await produce()
         ans = raw.answer if isinstance(raw, ProducedAnswer) else raw
@@ -167,12 +195,8 @@ async def async_cached_qa(
     bundle = resolve_async_bundle(target, bundle_id=bundle_id, bundle_version=bundle_version)
 
     async def _produce() -> ProducedAnswer:
-        raw = await produce()
-        if isinstance(raw, ProducedAnswer):
-            return raw
-        return ProducedAnswer(
-            answer=raw,
-            cacheable=bool(raw.strip()),
+        return _normalize_produced(
+            await produce(),
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )

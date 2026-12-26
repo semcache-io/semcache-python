@@ -1,19 +1,43 @@
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 DEFAULT_BUNDLE_VERSION = "default"
 DEFAULT_ENDPOINT = "https://api.semcache.io"
+MAX_QUESTION_CHARS = 4096
+
+
+class InheritType:
+    """Sentinel indicating a parameter inherits the parent client's setting."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<INHERIT>"
+
+
+INHERIT = InheritType()
+
+
+def sanitize_question(raw: str) -> str:
+    """Remove invisible Unicode control characters (category Cc) while keeping \\n, \\r, and \\t."""
+    if not any(unicodedata.category(ch) == "Cc" and ch not in ("\n", "\r", "\t") for ch in raw):
+        return raw
+    return "".join(
+        ch for ch in raw if unicodedata.category(ch) != "Cc" or ch in ("\n", "\r", "\t")
+    )
+
 
 CacheMode = Literal["active", "observe"]
 MatchedBy = Literal["exact_text", "meaning"]
 NoCandidatesReason = Literal["no_entries", "no_match"]
 
 _RETRYABLE_KINDS = frozenset({"unavailable", "rate_limited"})
-_DEGRADABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded"})
+_DEGRADABLE_KINDS = frozenset({"unavailable", "rate_limited", "deadline_exceeded", "internal"})
 
 
 def validate_cache_mode(mode: CacheMode) -> CacheMode:
@@ -36,6 +60,12 @@ def validate_expiry_options(
     if expire_in_seconds is not None and expire_at is not None:
         raise ValueError("specify either 'expire_in_seconds' or 'expire_at', not both")
     validate_positive_seconds(expire_in_seconds, name="expire_in_seconds")
+    if isinstance(expire_at, datetime) and (
+        expire_at.tzinfo is None or expire_at.utcoffset() is None
+    ):
+        raise ValueError(
+            "expire_at datetime must be timezone-aware (e.g. datetime(..., tzinfo=UTC))"
+        )
 
 
 def resolve_expiry(
@@ -178,7 +208,29 @@ def _empty_fields() -> dict[str, str]:
     return {}
 
 
-@dataclass(slots=True)
+def _reconstruct_semcache_error(
+    kind: str,
+    status: int,
+    detail: str,
+    fields: dict[str, str],
+    request_id: str | None,
+    retry_after_ms: int | None,
+    region: str | None,
+    endpoint: str | None,
+) -> SemcacheError:
+    return SemcacheError(
+        kind=kind,
+        status=status,
+        detail=detail,
+        fields=fields,
+        request_id=request_id,
+        retry_after_ms=retry_after_ms,
+        region=region,
+        endpoint=endpoint,
+    )
+
+
+@dataclass(eq=False, slots=True)
 class SemcacheError(Exception):
     kind: str
     status: int
@@ -188,6 +240,24 @@ class SemcacheError(Exception):
     retry_after_ms: int | None = None
     region: str | None = None
     endpoint: str | None = None
+
+    def __post_init__(self) -> None:
+        Exception.__init__(self, self.detail)
+
+    def __reduce__(self) -> tuple[Callable[..., SemcacheError], tuple[Any, ...]]:
+        return (
+            _reconstruct_semcache_error,
+            (
+                self.kind,
+                self.status,
+                self.detail,
+                dict(self.fields),
+                self.request_id,
+                self.retry_after_ms,
+                self.region,
+                self.endpoint,
+            ),
+        )
 
     def is_retryable(self) -> bool:
         """Return True when this error represents a transient condition safe to retry."""

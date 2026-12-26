@@ -23,6 +23,7 @@ from semcache_sdk.models import (
 )
 
 _CACHEABLE_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
+_IGNORED_THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 
 
 class _SyncMessagesAPI(Protocol):
@@ -59,6 +60,8 @@ def _extract_anthropic_answer(
             block_text = getattr(block, "text", None)
             if isinstance(block_text, str):
                 text_parts.append(block_text)
+        elif block_type in _IGNORED_THINKING_BLOCK_TYPES:
+            continue
         elif block_type is not None:
             has_non_text = True
     combined = "".join(text_parts)

@@ -230,3 +230,66 @@ def test_should_reject_invalid_cache_mode() -> None:
         pytest.raises(ValueError, match="mode must be"),
     ):
         client.cache(CACHE_ID, mode="invalid")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_should_preserve_live_answer_on_post_produce_errors_in_observe_mode() -> None:
+    transport, _, _ = _make_mock_transport()
+    events: list[ObserveEvent] = []
+
+    with Client(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as client:
+        out_surr = client.get_or_set(
+            CACHE_ID,
+            bundle_id="docs",
+            question="Q?",
+            produce=lambda: ProducedAnswer("observe\ud800live"),
+            mode="observe",
+            on_observe=events.append,
+        )
+        assert isinstance(out_surr, GetOrSetMiss)
+        assert out_surr.answer == "observe\ud800live"
+        assert out_surr.stored is False
+        assert out_surr.store_error is not None
+        assert out_surr.store_error.kind == "invalid_input"
+
+        bad_produced = ProducedAnswer("observe-bad-ttl")
+        object.__setattr__(bad_produced, "expire_in_seconds", 0)
+        out_ttl = client.get_or_set(
+            CACHE_ID,
+            bundle_id="docs",
+            question="Q2?",
+            produce=lambda: bad_produced,
+            mode="observe",
+            on_observe=events.append,
+        )
+        assert isinstance(out_ttl, GetOrSetMiss)
+        assert out_ttl.answer == "observe-bad-ttl"
+        assert out_ttl.stored is False
+        assert out_ttl.store_error is not None
+        assert out_ttl.store_error.kind == "invalid_input"
+
+    async with AsyncClient(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as aclient:
+
+        async def _prod() -> ProducedAnswer:
+            return ProducedAnswer("async-observe\ud800live")
+
+        aout = await aclient.get_or_set(
+            CACHE_ID,
+            bundle_id="docs",
+            question="Q3?",
+            produce=_prod,
+            mode="observe",
+            on_observe=events.append,
+        )
+        assert isinstance(aout, GetOrSetMiss)
+        assert aout.answer == "async-observe\ud800live"
+        assert aout.stored is False
+        assert aout.store_error is not None
+        assert aout.store_error.kind == "invalid_input"
+
+    assert len(events) == 3
+    assert all(ev.store_error is not None for ev in events)

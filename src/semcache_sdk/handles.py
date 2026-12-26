@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from semcache_sdk._http import normalize_cache_id
 from semcache_sdk.crypto import Keyring
 from semcache_sdk.models import (
+    INHERIT,
     AsyncOnObserveCallback,
     BundleSummaryRecord,
     BundleVersionRecord,
@@ -17,6 +18,7 @@ from semcache_sdk.models import (
     EntryRecord,
     GetOrSetOutcome,
     GetResult,
+    InheritType,
     ListBundlesPage,
     ListEntriesResult,
     OnObserveCallback,
@@ -53,7 +55,7 @@ class CacheHandle:
         client: Client,
         cache_id: str | uuid.UUID,
         *,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: OnObserveCallback | None = None,
@@ -61,7 +63,7 @@ class CacheHandle:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         self._client = client
         self._cache_id = normalize_cache_id(cache_id)
-        self._keyring = client.keyring if keyring is None else keyring
+        self._keyring = client.keyring if isinstance(keyring, InheritType) else keyring
         self._default_expire_in_seconds = default_expire_in_seconds
         self._mode: CacheMode = validate_cache_mode(mode)
         self._on_observe = on_observe
@@ -521,7 +523,7 @@ class AsyncCacheHandle:
         client: AsyncClient,
         cache_id: str | uuid.UUID,
         *,
-        keyring: Keyring | None = None,
+        keyring: Keyring | None | InheritType = INHERIT,
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: AsyncOnObserveCallback | None = None,
@@ -529,7 +531,7 @@ class AsyncCacheHandle:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         self._client = client
         self._cache_id = normalize_cache_id(cache_id)
-        self._keyring = client.keyring if keyring is None else keyring
+        self._keyring = client.keyring if isinstance(keyring, InheritType) else keyring
         self._default_expire_in_seconds = default_expire_in_seconds
         self._mode: CacheMode = validate_cache_mode(mode)
         self._on_observe = on_observe

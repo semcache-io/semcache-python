@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import functools
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from semcache_sdk.handles import (
     AsyncBundleHandle,
@@ -80,6 +81,7 @@ def semcache_node(
     `"observe"` mode.
     """
 
+    @functools.wraps(fn)
     def _wrapped(state: dict[str, Any]) -> dict[str, Any]:
         if cacheable_key and state.get(cacheable_key) is False:
             return fn(state)
@@ -102,10 +104,17 @@ def semcache_node(
         cache_handle = target.cache_handle if isinstance(target, BundleHandle) else target
         bundle = cache_handle.bundle(resolved_bundle_id, resolved_version)
         produced_state: dict[str, Any] | None = None
+        raw_non_mapping: Any = None
+        saw_non_mapping = False
 
         def _produce() -> ProducedAnswer:
-            nonlocal produced_state
-            produced_state = dict(fn(state))
+            nonlocal produced_state, raw_non_mapping, saw_non_mapping
+            raw_out: Any = fn(state)
+            if not isinstance(raw_out, Mapping):
+                saw_non_mapping = True
+                raw_non_mapping = raw_out
+                return ProducedAnswer(answer="", cacheable=False)
+            produced_state = dict(cast(Mapping[str, Any], raw_out))
             raw_ans = produced_state.get(answer_key)
             if isinstance(raw_ans, str) and raw_ans.strip():
                 return ProducedAnswer(
@@ -132,6 +141,9 @@ def semcache_node(
             if metadata_key:
                 out[metadata_key] = _metadata_dict(cached)
             return out
+
+        if saw_non_mapping:
+            return cast(dict[str, Any], raw_non_mapping)
 
         result: dict[str, Any] = (
             produced_state if produced_state is not None else {answer_key: outcome.answer}
@@ -163,6 +175,7 @@ def async_semcache_node(
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """Async counterpart to `semcache_node` for async LangGraph nodes."""
 
+    @functools.wraps(fn)
     async def _wrapped(state: dict[str, Any]) -> dict[str, Any]:
         if cacheable_key and state.get(cacheable_key) is False:
             return await fn(state)
@@ -185,10 +198,17 @@ def async_semcache_node(
         cache_handle = target.cache_handle if isinstance(target, AsyncBundleHandle) else target
         bundle = cache_handle.bundle(resolved_bundle_id, resolved_version)
         produced_state: dict[str, Any] | None = None
+        raw_non_mapping: Any = None
+        saw_non_mapping = False
 
         async def _produce() -> ProducedAnswer:
-            nonlocal produced_state
-            produced_state = dict(await fn(state))
+            nonlocal produced_state, raw_non_mapping, saw_non_mapping
+            raw_out: Any = await fn(state)
+            if not isinstance(raw_out, Mapping):
+                saw_non_mapping = True
+                raw_non_mapping = raw_out
+                return ProducedAnswer(answer="", cacheable=False)
+            produced_state = dict(cast(Mapping[str, Any], raw_out))
             raw_ans = produced_state.get(answer_key)
             if isinstance(raw_ans, str) and raw_ans.strip():
                 return ProducedAnswer(
@@ -215,6 +235,9 @@ def async_semcache_node(
             if metadata_key:
                 out[metadata_key] = _metadata_dict(cached)
             return out
+
+        if saw_non_mapping:
+            return cast(dict[str, Any], raw_non_mapping)
 
         result: dict[str, Any] = (
             produced_state if produced_state is not None else {answer_key: outcome.answer}
@@ -243,6 +266,7 @@ def semcache_tool(
     Works with LangChain `@tool`, LangGraph tools, PydanticAI, OpenAI Agents SDK, and CrewAI.
     """
 
+    @functools.wraps(fn)
     def _wrapped(question: str) -> str:
         res = cached_qa(
             target,
@@ -275,6 +299,7 @@ def async_semcache_tool(
 ) -> Callable[[str], Awaitable[str]]:
     """Async counterpart to `semcache_tool` for async agent tools."""
 
+    @functools.wraps(fn)
     async def _wrapped(question: str) -> str:
         res = await async_cached_qa(
             target,

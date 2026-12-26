@@ -44,10 +44,14 @@ def _extract_query_text(query_or_bundle: Any) -> str:
 
 
 def _extract_response_text(resp: Any) -> str:
-    val = getattr(resp, "response", None)
-    if isinstance(val, str):
-        return val
-    return str(resp)
+    if resp is None:
+        return ""
+    if isinstance(resp, str):
+        return resp
+    if hasattr(resp, "response"):
+        val = getattr(resp, "response", None)
+        return val if isinstance(val, str) else ""
+    return ""
 
 
 def _empty_nodes() -> list[Any]:

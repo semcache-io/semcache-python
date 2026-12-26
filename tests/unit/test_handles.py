@@ -462,3 +462,78 @@ async def test_should_support_async_cache_and_bundle_handles() -> None:
         get_and_diff_bodies = [b for op, b in recorded if op in ("get", "diff")]
         assert len(get_and_diff_bodies) >= 3
         assert all("threshold" not in b for b in get_and_diff_bodies)
+
+
+async def test_should_allow_explicit_keyring_none_opt_out_for_plaintext_cache() -> None:
+    client_ring = Keyring(current=Keyring.generate_key())
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    store: dict[tuple[str, str, str], str] = {}
+
+    def plaintext_handler(req: httpx2.Request) -> httpx2.Response:
+        op = req.url.path.rsplit("/", 1)[-1]
+        body = json.loads(req.content.decode("utf-8"))
+        recorded.append((op, body))
+        if op == "set":
+            store[(body["bundle_id"], body.get("bundle_version", "default"), body["question"])] = (
+                body["answer"]
+            )
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "aa" * 32, "revision": 1},
+            )
+        if op == "get":
+            key = (body["bundle_id"], body.get("bundle_version", "default"), body["question"])
+            ans = store[key]
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [
+                        {
+                            "question": body["question"],
+                            "answer": ans,
+                            "etag": "aa" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        }
+                    ],
+                },
+            )
+        return httpx2.Response(404)
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=client_ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(plaintext_handler),
+    ) as client:
+        plain = client.cache(CACHE_ID, keyring=None)
+        assert plain.keyring is None
+        plain.set("docs", "Q?", "plain-sync")
+        assert "answer_encrypted" not in recorded[-1][1]
+        assert recorded[-1][1]["answer"] == "plain-sync"
+        got = plain.get("docs", "Q?")
+        assert got.candidates[0].answer == "plain-sync"
+
+        # Direct client call with keyring=None also opts out of client_ring.
+        client.set(CACHE_ID, bundle_id="docs", question="Q2?", answer="plain-direct", keyring=None)
+        assert "answer_encrypted" not in recorded[-1][1]
+        got2 = client.get(CACHE_ID, bundle_id="docs", question="Q2?", keyring=None)
+        assert got2.candidates[0].answer == "plain-direct"
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=client_ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(plaintext_handler),
+    ) as aclient:
+        aplain = aclient.cache(CACHE_ID, keyring=None)
+        assert aplain.keyring is None
+        await aplain.set("docs", "Q-async?", "plain-async")
+        assert "answer_encrypted" not in recorded[-1][1]
+        agot = await aplain.get("docs", "Q-async?")
+        assert agot.candidates[0].answer == "plain-async"

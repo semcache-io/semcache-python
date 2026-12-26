@@ -16,6 +16,7 @@ from semcache_sdk.handles import (
 from semcache_sdk.models import (
     DEFAULT_BUNDLE_VERSION,
     DEFAULT_ENDPOINT,
+    MAX_QUESTION_CHARS,
     AsyncOnObserveCallback,
     BundleSummaryRecord,
     BundleVersionRecord,
@@ -41,6 +42,7 @@ from semcache_sdk.models import (
     RetryPolicy,
     SemcacheError,
     SetResult,
+    sanitize_question,
 )
 
 __all__ = [
@@ -68,6 +70,7 @@ __all__ = [
     "Keyring",
     "ListBundlesPage",
     "ListEntriesResult",
+    "MAX_QUESTION_CHARS",
     "MatchedBy",
     "NoCandidatesReason",
     "ObserveEvent",
@@ -83,4 +86,5 @@ __all__ = [
     "derive_key_id",
     "encrypt_envelope",
     "regional_endpoint",
+    "sanitize_question",
 ]

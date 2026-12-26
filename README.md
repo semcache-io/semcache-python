@@ -273,7 +273,7 @@ with Client(api_key="...", follow_region_redirects=True) as client:
 
 ## Graceful Degradation & Error Handling
 
-`get_or_set` degrades gracefully on transient cache errors (`err.is_degradable()` — `unavailable`, `rate_limited`, `deadline_exceeded`), invoking your `produce` callback and returning `GetOrSetMiss(..., degraded=True, stored=False, degrade_error=err)`. Non-degradable errors such as `401 unauthorized` or `421 wrong_region` propagate immediately.
+`get_or_set` degrades gracefully on transient cache errors (`err.is_degradable()` — `unavailable`, `rate_limited`, `deadline_exceeded`, `internal`), invoking your `produce` callback and returning `GetOrSetMiss(..., degraded=True, stored=False, degrade_error=err)`. Non-degradable errors such as `401 unauthorized` or `421 wrong_region` propagate immediately.
 
 Best-effort writes after a cache miss catch `SemcacheError` and return `GetOrSetMiss(..., stored=False, store_error=err)` so your application still returns the freshly produced answer.
 

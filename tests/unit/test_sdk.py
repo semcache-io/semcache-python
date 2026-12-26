@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import email.utils
 import json
+import pickle
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -16,6 +18,7 @@ import pytest
 from semcache_sdk import (
     DEFAULT_BUNDLE_VERSION,
     DEFAULT_ENDPOINT,
+    MAX_QUESTION_CHARS,
     AsyncClient,
     Client,
     GetOrSetHit,
@@ -28,6 +31,7 @@ from semcache_sdk import (
     SemcacheError,
     encrypt_envelope,
     regional_endpoint,
+    sanitize_question,
 )
 from semcache_sdk._http import (
     compute_backoff,
@@ -554,9 +558,10 @@ def test_should_expose_error_helper_methods_and_decode_problem_responses() -> No
         assert err.is_retryable() is True
         assert err.is_degradable() is True
 
-    err_deadline = SemcacheError(kind="deadline_exceeded", status=504, detail="timeout")
-    assert err_deadline.is_retryable() is False
-    assert err_deadline.is_degradable() is True
+    for kind in ("deadline_exceeded", "internal"):
+        err_deg = SemcacheError(kind=kind, status=500, detail="degradable")
+        assert err_deg.is_retryable() is False
+        assert err_deg.is_degradable() is True
 
     for kind in (
         "invalid_input",
@@ -567,7 +572,6 @@ def test_should_expose_error_helper_methods_and_decode_problem_responses() -> No
         "conflict",
         "payload_too_large",
         "wrong_region",
-        "internal",
     ):
         err = SemcacheError(kind=kind, status=400, detail="non-retryable")
         assert err.is_retryable() is False
@@ -1714,3 +1718,578 @@ async def test_should_enforce_wall_clock_deadline_on_slow_drip_sync_and_async_st
             await aclient.get(CACHE_ID, bundle_id="b1", question="Q?")
     assert aexc.value.kind == "deadline_exceeded"
     assert (time.monotonic() - t1) < 0.6
+
+
+async def test_should_sanitize_control_chars_and_skip_oversized_questions() -> None:
+    assert sanitize_question("Hello\x00\x07\x7f\x85\n\r\tWorld 🚀") == "Hello\n\r\tWorld 🚀"
+    assert MAX_QUESTION_CHARS == 4096
+
+    ring = Keyring(current=Keyring.generate_key())
+    seen_ops: list[tuple[str, dict[str, Any]]] = []
+    stored: dict[str, str] = {}
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        op = req.url.path.rsplit("/", 1)[-1]
+        body = json.loads(req.content.decode("utf-8"))
+        seen_ops.append((op, body))
+        if op == "set":
+            stored[body["question"]] = body["answer"]
+            return httpx2.Response(
+                200,
+                json={"cache_id": CACHE_ID, "stored": True, "etag": "aa" * 32, "revision": 1},
+            )
+        if op == "get":
+            ans = stored.get(body["question"])
+            if ans is None:
+                return httpx2.Response(
+                    200,
+                    json={
+                        "cache_id": CACHE_ID,
+                        "encrypted": True,
+                        "candidates": [],
+                        "reason": "no_entries",
+                    },
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": True,
+                    "candidates": [
+                        {
+                            "question": body["question"],
+                            "answer": ans,
+                            "etag": "aa" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        }
+                    ],
+                },
+            )
+        return httpx2.Response(404)
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        # Control chars stripped BEFORE AAD binding so encrypted round-trip succeeds.
+        client.set(CACHE_ID, bundle_id="b1", question="Refund\x00 policy?\x07", answer="30 days")
+        assert seen_ops[-1][1]["question"] == "Refund policy?"
+        got = client.get(CACHE_ID, bundle_id="b1", question="Refund\x00 policy?\x7f")
+        assert len(got.candidates) == 1
+        assert got.candidates[0].answer == "30 days"
+
+        # 4097 code points skips /get and /set completely and invokes produce directly.
+        before = len(seen_ops)
+        oversized = "a" * (MAX_QUESTION_CHARS + 1)
+        out = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question=oversized,
+            produce=lambda: ProducedAnswer("live-oversized"),
+        )
+        assert isinstance(out, GetOrSetMiss)
+        assert out.answer == "live-oversized"
+        assert out.stored is False
+        assert out.degraded is False
+        assert len(seen_ops) == before
+
+        # 4096 multi-byte emoji code points (> 4096 UTF-8 bytes) IS allowed.
+        emoji_4096 = "🚀" * MAX_QUESTION_CHARS
+        out_emoji = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question=emoji_4096,
+            produce=lambda: ProducedAnswer("emoji-ok"),
+        )
+        assert isinstance(out_emoji, GetOrSetMiss)
+        assert out_emoji.stored is True
+        assert seen_ops[-2][0] == "get"
+        assert seen_ops[-1][0] == "set"
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        before = len(seen_ops)
+
+        async def _prod_big() -> ProducedAnswer:
+            return ProducedAnswer("async-oversized")
+
+        aout = await aclient.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="🚀" * (MAX_QUESTION_CHARS + 1),
+            produce=_prod_big,
+        )
+        assert isinstance(aout, GetOrSetMiss)
+        assert aout.answer == "async-oversized"
+        assert aout.stored is False
+        assert len(seen_ops) == before
+
+
+async def test_should_fail_closed_on_encryption_contract_mismatch() -> None:
+    ring = Keyring(current=Keyring.generate_key())
+    resp_encrypted = True
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        op = req.url.path.rsplit("/", 1)[-1]
+        if op == "get":
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": resp_encrypted,
+                    "candidates": [
+                        {
+                            "question": "Q?",
+                            "answer": "c2VjcmV0LWNpcGhlcnRleHQ=",
+                            "etag": "aa" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        }
+                    ],
+                },
+            )
+        if op == "diff":
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": resp_encrypted,
+                    "question": "Q?",
+                    "from": {
+                        "bundle_version": "v1",
+                        "candidate": {
+                            "question": "Q?",
+                            "answer": "c2VjcmV0",
+                            "etag": "11" * 32,
+                            "probability": 1.0,
+                            "matched_by": "exact_text",
+                            "revision": 1,
+                        },
+                    },
+                    "to": {"bundle_version": "v2", "candidate": None, "reason": "no_entries"},
+                    "answer_changed": None,
+                },
+            )
+        if op == "entries":
+            body = json.loads(req.content.decode("utf-8"))
+            inc = bool(body.get("include_answers"))
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": resp_encrypted,
+                    "items": [
+                        {
+                            "id": "e1",
+                            "bundle_id": "b1",
+                            "bundle_version": "v1",
+                            "question": "Q?",
+                            "answer": "c2VjcmV0" if inc else None,
+                            "answer_bytes": 6,
+                            "etag": "aa" * 32,
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z",
+                        }
+                    ],
+                    "next_cursor": None,
+                },
+            )
+        return httpx2.Response(404)
+
+    # Encrypted response without keyring fails closed on get, diff, and entries(include_answers).
+    resp_encrypted = True
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        with pytest.raises(SemcacheError) as exc_get:
+            client.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert exc_get.value.kind == "invalid_input"
+
+        with pytest.raises(SemcacheError) as exc_diff:
+            client.diff(CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?")
+        assert exc_diff.value.kind == "invalid_input"
+
+        with pytest.raises(SemcacheError) as exc_entries:
+            client.list_entries(CACHE_ID, include_answers=True)
+        assert exc_entries.value.kind == "invalid_input"
+
+        # Metadata-only listing without answers still works without a keyring.
+        meta = client.list_entries(CACHE_ID, include_answers=False)
+        assert len(meta.items) == 1
+        assert meta.items[0].answer is None
+
+    # Plaintext response with keyring fails closed on get, diff, list_entries(include_answers=True).
+    resp_encrypted = False
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        keyring=ring,
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        with pytest.raises(SemcacheError) as exc_aget:
+            await aclient.get(CACHE_ID, bundle_id="b1", question="Q?")
+        assert exc_aget.value.kind == "invalid_input"
+
+        with pytest.raises(SemcacheError) as exc_adiff:
+            await aclient.diff(
+                CACHE_ID, bundle_id="b1", from_version="v1", to_version="v2", question="Q?"
+            )
+        assert exc_adiff.value.kind == "invalid_input"
+
+        with pytest.raises(SemcacheError) as exc_aentries:
+            await aclient.list_entries(CACHE_ID, include_answers=True)
+        assert exc_aentries.value.kind == "invalid_input"
+
+
+async def test_should_degrade_on_500_internal_and_malformed_200_in_get_or_set() -> None:
+    mode = "500"
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        if mode == "500":
+            return httpx2.Response(
+                500,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "internal", "detail": "upstream panic"},
+            )
+        return httpx2.Response(200, content=b"{corrupt-json")
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        out_500 = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("live-500"),
+        )
+        assert isinstance(out_500, GetOrSetMiss)
+        assert out_500.answer == "live-500"
+        assert out_500.degraded is True
+        assert out_500.degrade_error is not None
+        assert out_500.degrade_error.kind == "internal"
+
+        mode = "bad-200"
+        out_bad = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("live-bad-200"),
+        )
+        assert isinstance(out_bad, GetOrSetMiss)
+        assert out_bad.answer == "live-bad-200"
+        assert out_bad.degraded is True
+        assert out_bad.degrade_error is not None
+        assert out_bad.degrade_error.kind == "internal"
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        mode = "500"
+
+        async def _prod() -> ProducedAnswer:
+            return ProducedAnswer("async-live-500")
+
+        aout = await aclient.get_or_set(CACHE_ID, bundle_id="b1", question="Q?", produce=_prod)
+        assert isinstance(aout, GetOrSetMiss)
+        assert aout.answer == "async-live-500"
+        assert aout.degraded is True
+        assert aout.degrade_error is not None
+        assert aout.degrade_error.kind == "internal"
+
+
+async def test_should_preserve_produced_answer_on_surrogate_and_post_produce_errors() -> None:
+    calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if req.url.path.endswith("/get"):
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [],
+                    "reason": "no_entries",
+                },
+            )
+        raise AssertionError("set must not hit network for unencodable JSON")
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=3, initial_backoff=0.001, max_backoff=0.002),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        # Direct set with lone surrogate fails fast as non-retryable invalid_input without retries.
+        with pytest.raises(SemcacheError) as exc_surr:
+            client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="bad\ud800surrogate")
+        assert exc_surr.value.kind == "invalid_input"
+        assert exc_surr.value.status == 400
+        assert calls == 0
+
+        # get_or_set preserves live answer even when produced answer contains a lone surrogate.
+        surr_out = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("live\ud800answer"),
+        )
+        assert isinstance(surr_out, GetOrSetMiss)
+        assert surr_out.answer == "live\ud800answer"
+        assert surr_out.stored is False
+        assert surr_out.store_error is not None
+        assert surr_out.store_error.kind == "invalid_input"
+
+        # Upfront invalid default_expire_in_seconds fails fast before produce().
+        with pytest.raises(ValueError, match="default_expire_in_seconds"):
+            client.get_or_set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                produce=lambda: (_ for _ in ()).throw(AssertionError("must not run")),
+                default_expire_in_seconds=0,
+            )
+
+        # Post-produce validation errors preserve live answer as store_error.
+        bad_produced = ProducedAnswer("live-valid")
+        object.__setattr__(bad_produced, "expire_in_seconds", 0)
+        bad_ttl_out = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: bad_produced,
+        )
+        assert isinstance(bad_ttl_out, GetOrSetMiss)
+        assert bad_ttl_out.answer == "live-valid"
+        assert bad_ttl_out.stored is False
+        assert bad_ttl_out.store_error is not None
+        assert bad_ttl_out.store_error.kind == "invalid_input"
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=3, initial_backoff=0.001, max_backoff=0.002),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+
+        async def _prod_surr() -> ProducedAnswer:
+            return ProducedAnswer("async\ud800answer")
+
+        asurr = await aclient.get_or_set(
+            CACHE_ID, bundle_id="b1", question="Q?", produce=_prod_surr
+        )
+        assert isinstance(asurr, GetOrSetMiss)
+        assert asurr.answer == "async\ud800answer"
+        assert asurr.stored is False
+        assert asurr.store_error is not None
+        assert asurr.store_error.kind == "invalid_input"
+
+
+async def test_should_skip_blank_answers_and_reject_non_string_answers() -> None:
+    set_calls = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal set_calls
+        if req.url.path.endswith("/set"):
+            set_calls += 1
+        return httpx2.Response(
+            200,
+            json={
+                "cache_id": CACHE_ID,
+                "encrypted": False,
+                "candidates": [],
+                "reason": "no_entries",
+            },
+        )
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        with pytest.raises(SemcacheError) as exc_non_str:
+            client.set(
+                CACHE_ID,
+                bundle_id="b1",
+                question="Q?",
+                answer=123,  # type: ignore[arg-type]
+            )
+        assert exc_non_str.value.kind == "invalid_input"
+        assert set_calls == 0
+
+        blank_out = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("   \n\t  "),
+        )
+        assert isinstance(blank_out, GetOrSetMiss)
+        assert blank_out.answer == "   \n\t  "
+        assert blank_out.stored is False
+        assert blank_out.store_error is None
+        assert set_calls == 0
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+
+        async def _prod_empty() -> ProducedAnswer:
+            return ProducedAnswer("")
+
+        ablank = await aclient.get_or_set(
+            CACHE_ID, bundle_id="b1", question="Q?", produce=_prod_empty
+        )
+        assert isinstance(ablank, GetOrSetMiss)
+        assert ablank.stored is False
+        assert ablank.store_error is None
+        assert set_calls == 0
+
+
+async def test_should_bound_best_effort_set_to_get_timeout_without_retries() -> None:
+    set_attempts = 0
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        nonlocal set_attempts
+        if req.url.path.endswith("/get"):
+            return httpx2.Response(
+                200,
+                json={
+                    "cache_id": CACHE_ID,
+                    "encrypted": False,
+                    "candidates": [],
+                    "reason": "no_entries",
+                },
+            )
+        set_attempts += 1
+        return httpx2.Response(
+            503,
+            headers={"content-type": "application/problem+json"},
+            json={"kind": "unavailable", "detail": "temporary"},
+        )
+
+    policy = RetryPolicy(max_attempts=3, initial_backoff=0.05, max_backoff=0.1)
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        call_timeout=5.0,
+        get_timeout=0.15,
+        retry=policy,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        out = client.get_or_set(
+            CACHE_ID,
+            bundle_id="b1",
+            question="Q?",
+            produce=lambda: ProducedAnswer("fresh"),
+        )
+        assert isinstance(out, GetOrSetMiss)
+        assert out.answer == "fresh"
+        assert out.stored is False
+        assert out.store_error is not None
+        assert out.store_error.kind == "unavailable"
+        assert set_attempts == 1
+
+    set_attempts = 0
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        call_timeout=5.0,
+        get_timeout=0.15,
+        retry=policy,
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+
+        async def _prod() -> ProducedAnswer:
+            return ProducedAnswer("fresh-async")
+
+        aout = await aclient.get_or_set(CACHE_ID, bundle_id="b1", question="Q?", produce=_prod)
+        assert isinstance(aout, GetOrSetMiss)
+        assert aout.stored is False
+        assert aout.store_error is not None
+        assert aout.store_error.kind == "unavailable"
+        assert set_attempts == 1
+
+
+def test_should_support_exception_args_hashing_pickle_and_copy_on_semcache_error() -> None:
+    err = SemcacheError(
+        kind="rate_limited",
+        status=429,
+        detail="slow down",
+        fields={"question": "too fast"},
+        request_id="req-99",
+        retry_after_ms=500,
+        region="us-east-1",
+        endpoint="https://us-east-1.api.semcache.io",
+    )
+    assert err.args == ("slow down",)
+    assert hash(err) is not None
+    assert err in {err}
+
+    unpickled = pickle.loads(pickle.dumps(err))
+    assert unpickled.kind == err.kind
+    assert unpickled.status == err.status
+    assert unpickled.detail == err.detail
+    assert unpickled.fields == err.fields
+    assert unpickled.request_id == err.request_id
+    assert unpickled.retry_after_ms == err.retry_after_ms
+    assert unpickled.region == err.region
+    assert unpickled.endpoint == err.endpoint
+    assert unpickled.args == ("slow down",)
+
+    copied = copy.deepcopy(err)
+    assert copied.detail == "slow down"
+    assert copied.fields == {"question": "too fast"}
+
+
+def test_should_reject_naive_datetime_expire_at_and_send_sdk_user_agent() -> None:
+    naive = datetime(2027, 1, 1, 12, 0, 0)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        ProducedAnswer("A", expire_at=naive)
+
+    seen_ua: list[str | None] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        seen_ua.append(req.headers.get("user-agent"))
+        return httpx2.Response(
+            200,
+            json={"global_endpoint": "https://api.semcache.io", "regions": []},
+        )
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            client.set(CACHE_ID, bundle_id="b1", question="Q?", answer="A", expire_at=naive)
+        client.list_regions()
+
+    assert len(seen_ua) == 1
+    assert seen_ua[0] is not None
+    assert seen_ua[0].startswith("semcache-python/")
