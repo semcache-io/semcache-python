@@ -431,6 +431,7 @@ class PendingVersionSummary:
 class GoldenStatusResponse:
     lock: GoldenLockRecord
     pending_versions: tuple[PendingVersionSummary, ...] = ()
+    rollback_versions: tuple[PendingVersionSummary, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

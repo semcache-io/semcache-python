@@ -1557,7 +1557,20 @@ def decode_golden_status_response(data: dict[str, Any]) -> GoldenStatusResponse:
             if isinstance(raw_pending, list)
             else ()
         )
-        return GoldenStatusResponse(lock=lock, pending_versions=pending)
+        raw_rollback = data.get("rollback_versions")
+        rollback = (
+            tuple(
+                _parse_pending_version_summary(_require_dict(p, "rollback_versions[]"))
+                for p in cast(list[Any], raw_rollback)
+            )
+            if isinstance(raw_rollback, list)
+            else ()
+        )
+        return GoldenStatusResponse(
+            lock=lock,
+            pending_versions=pending,
+            rollback_versions=rollback,
+        )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("golden-lock/status", exc) from exc
 
