@@ -10,7 +10,15 @@ import ssl
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, TypeVar, cast
@@ -23,23 +31,52 @@ from semcache_sdk.crypto import Keyring, decrypt_envelope, encrypt_envelope
 from semcache_sdk.models import (
     DEFAULT_BUNDLE_VERSION,
     DEFAULT_ENDPOINT,
+    BundleMetadataResponse,
     BundleSummaryRecord,
     BundleVersionRecord,
     BundleVersionsPage,
     Candidate,
     DiffResult,
     DiffSide,
+    DocumentDiffItem,
+    DocumentDiffStatus,
+    DocumentManifestEntry,
+    EntryProvenance,
     EntryRecord,
     GetResult,
+    GoldenApproveResponse,
+    GoldenCopyVersionResponse,
+    GoldenFreezeResponse,
+    GoldenHistoryPage,
+    GoldenListPage,
+    GoldenLockAction,
+    GoldenLockHistoryRecord,
+    GoldenLockMeta,
+    GoldenLockRecord,
+    GoldenLockStatusSummary,
+    GoldenReviewItem,
+    GoldenReviewResponse,
+    GoldenReviewSide,
+    GoldenReviewStatus,
+    GoldenReviewSummary,
+    GoldenStatusResponse,
     ListBundlesPage,
     ListEntriesResult,
     MatchedBy,
     NoCandidatesReason,
+    PendingVersionSummary,
     RegionInfo,
     RegionsResult,
     RetryPolicy,
     SemcacheError,
     SetResult,
+    SourceCitation,
+    StageCandidateHint,
+    TextDiffGranularity,
+    TextDiffOp,
+    TextDiffPayload,
+    TextDiffSegment,
+    TrustStatus,
     sanitize_question,
     validate_expiry_options,
 )
@@ -401,6 +438,7 @@ def decode_error_response(
                     retry_after_ms = ra_ms
                 raw_region = body_dict.get("region")
                 raw_endpoint = body_dict.get("endpoint")
+                raw_code = body_dict.get("code")
                 return SemcacheError(
                     kind=kind,
                     status=status,
@@ -410,6 +448,7 @@ def decode_error_response(
                     retry_after_ms=retry_after_ms,
                     region=str(raw_region) if isinstance(raw_region, str) else None,
                     endpoint=str(raw_endpoint) if isinstance(raw_endpoint, str) else None,
+                    code=str(raw_code) if isinstance(raw_code, str) else None,
                 )
         except Exception:
             pass
@@ -539,6 +578,135 @@ def _check_encryption_contract(*, resp_encrypted: bool, has_keyring: bool) -> No
         )
 
 
+def serialize_document_manifest(doc: DocumentManifestEntry | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(doc, Mapping):
+        return {str(k): v for k, v in doc.items() if v is not None}
+    out: dict[str, Any] = {
+        "filename": doc.filename,
+        "hash": doc.hash,
+        "size_bytes": doc.size_bytes,
+    }
+    if doc.doc_id is not None:
+        out["doc_id"] = doc.doc_id
+    if doc.title is not None:
+        out["title"] = doc.title
+    if doc.description is not None:
+        out["description"] = doc.description
+    if doc.created_at is not None:
+        out["created_at"] = doc.created_at
+    if doc.updated_at is not None:
+        out["updated_at"] = doc.updated_at
+    if doc.mime_type is not None:
+        out["mime_type"] = doc.mime_type
+    if doc.source_url is not None:
+        out["source_url"] = doc.source_url
+    return out
+
+
+def serialize_provenance(prov: EntryProvenance | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(prov, Mapping):
+        return {str(k): v for k, v in prov.items() if v is not None}
+    out: dict[str, Any] = {}
+    if prov.agent is not None:
+        out["agent"] = prov.agent
+    if prov.model is not None:
+        out["model"] = prov.model
+    if prov.prompt_version is not None:
+        out["prompt_version"] = prov.prompt_version
+    if prov.citations:
+        cits: list[dict[str, Any]] = []
+        for c in prov.citations:
+            item: dict[str, Any] = {"doc": c.doc}
+            if c.section is not None:
+                item["section"] = c.section
+            if c.page is not None:
+                item["page"] = c.page
+            cits.append(item)
+        out["citations"] = cits
+    if prov.trace_id is not None:
+        out["trace_id"] = prov.trace_id
+    if prov.custom is not None:
+        out["custom"] = prov.custom
+    return out
+
+
+def _parse_document_manifest(raw: dict[str, Any]) -> DocumentManifestEntry:
+    doc_id = raw.get("doc_id")
+    title = raw.get("title")
+    desc = raw.get("description")
+    created = raw.get("created_at")
+    updated = raw.get("updated_at")
+    mime = raw.get("mime_type")
+    src = raw.get("source_url")
+    return DocumentManifestEntry(
+        filename=str(raw["filename"]),
+        hash=str(raw["hash"]),
+        size_bytes=int(raw["size_bytes"]),
+        doc_id=str(doc_id) if doc_id is not None else None,
+        title=str(title) if title is not None else None,
+        description=str(desc) if desc is not None else None,
+        created_at=str(created) if created is not None else None,
+        updated_at=str(updated) if updated is not None else None,
+        mime_type=str(mime) if mime is not None else None,
+        source_url=str(src) if src is not None else None,
+    )
+
+
+def _parse_provenance(raw: Any) -> EntryProvenance | None:
+    if not isinstance(raw, dict):
+        return None
+    d = cast(dict[str, Any], raw)
+    raw_cits = d.get("citations")
+    cits: list[SourceCitation] = []
+    if isinstance(raw_cits, list):
+        for item in cast(list[Any], raw_cits):
+            if isinstance(item, dict):
+                cd = cast(dict[str, Any], item)
+                sec = cd.get("section")
+                pg = cd.get("page")
+                cits.append(
+                    SourceCitation(
+                        doc=str(cd["doc"]),
+                        section=str(sec) if sec is not None else None,
+                        page=str(pg) if pg is not None else None,
+                    )
+                )
+    agent = d.get("agent")
+    model = d.get("model")
+    pv = d.get("prompt_version")
+    tid = d.get("trace_id")
+    return EntryProvenance(
+        agent=str(agent) if agent is not None else None,
+        model=str(model) if model is not None else None,
+        prompt_version=str(pv) if pv is not None else None,
+        citations=tuple(cits),
+        trace_id=str(tid) if tid is not None else None,
+        custom=d.get("custom"),
+    )
+
+
+def _parse_actor(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, dict):
+        d = cast(dict[str, Any], raw)
+        label = d.get("label")
+        if isinstance(label, str) and label:
+            return label
+        kind = d.get("kind")
+        actor_id = d.get("id")
+        if isinstance(kind, str) and kind and isinstance(actor_id, str) and actor_id:
+            return f"{kind}:{actor_id}"
+        if isinstance(actor_id, str) and actor_id:
+            return actor_id
+        if isinstance(kind, str) and kind:
+            return kind
+        return str(d)
+    return str(raw)
+
+
 def build_get_payload(
     *,
     bundle_id: str,
@@ -546,6 +714,7 @@ def build_get_payload(
     question: str,
     k: int | None,
     consistent: bool,
+    bypass_golden_lock: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "bundle_id": bundle_id,
@@ -557,6 +726,8 @@ def build_get_payload(
         payload["k"] = k
     if consistent:
         payload["consistent"] = True
+    if bypass_golden_lock:
+        payload["bypass_golden_lock"] = True
     return payload
 
 
@@ -573,6 +744,8 @@ def build_set_payload(
     if_revision: int | None,
     expire_in_seconds: int | None,
     expire_at: datetime | str | None,
+    provenance: EntryProvenance | Mapping[str, Any] | None = None,
+    documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     raw_answer: Any = answer
     if not isinstance(raw_answer, str):
@@ -627,6 +800,10 @@ def build_set_payload(
         payload["expire_at"] = (
             expire_at.isoformat() if isinstance(expire_at, datetime) else expire_at
         )
+    if provenance is not None:
+        payload["provenance"] = serialize_provenance(provenance)
+    if documents is not None:
+        payload["documents"] = [serialize_document_manifest(d) for d in documents]
 
     is_conditional = only_if_new or (if_match is not None) or (if_revision is not None)
     return payload, (not is_conditional)
@@ -699,13 +876,17 @@ def _parse_candidate(
             return None
         answer = decrypted
 
+    rev_raw = raw.get("revision")
+    trust_raw = raw.get("trust_status")
     return Candidate(
         question=question,
         answer=answer,
         etag=str(raw["etag"]),
         probability=float(raw["probability"]),
         matched_by=cast(MatchedBy, str(raw["matched_by"])),
-        revision=int(raw.get("revision", 1)),
+        revision=int(rev_raw) if rev_raw is not None else 1,
+        trust_status=cast(TrustStatus, str(trust_raw)) if trust_raw is not None else "auto_cached",
+        provenance=_parse_provenance(raw.get("provenance")),
     )
 
 
@@ -719,26 +900,66 @@ def decode_get_response(
 ) -> GetResult:
     try:
         encrypted = bool(data["encrypted"])
-        _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
-        effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+        raw_cands = _require_list(data["candidates"], "candidates")
+        cache_id_str = str(data["cache_id"])
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("get", exc) from exc
+
+    _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
+
+    try:
+        fallback_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+        raw_served_ver = data.get("served_bundle_version")
+        served_bundle_version = (
+            str(raw_served_ver)
+            if isinstance(raw_served_ver, str) and raw_served_ver
+            else fallback_version
+        )
+        raw_served_bid = data.get("served_bundle_id")
+        served_bundle_id = (
+            str(raw_served_bid) if isinstance(raw_served_bid, str) and raw_served_bid else None
+        )
+        effective_bundle_id = served_bundle_id if served_bundle_id is not None else bundle_id
+
         candidates: list[Candidate] = []
-        for raw_cand in _require_list(data["candidates"], "candidates"):
+        for raw_cand in raw_cands:
             parsed = _parse_candidate(
                 _require_dict(raw_cand, "candidates[]"),
                 encrypted=encrypted,
                 keyring=keyring,
                 cache_id=cache_id,
-                bundle_id=bundle_id,
-                bundle_version=effective_version,
+                bundle_id=effective_bundle_id,
+                bundle_version=served_bundle_version,
             )
             if parsed is not None:
                 candidates.append(parsed)
         reason_raw = data.get("reason")
+        gl_raw = data.get("golden_lock")
+        golden_lock: GoldenLockMeta | None = None
+        if gl_raw is not None:
+            gld = _require_dict(gl_raw, "golden_lock")
+            golden_lock = GoldenLockMeta(
+                golden_version=str(gld["golden_version"]),
+                bypassed=bool(gld["bypassed"]),
+            )
+        sc_raw = data.get("stage_candidate")
+        stage_candidate: StageCandidateHint | None = None
+        if sc_raw is not None:
+            scd = _require_dict(sc_raw, "stage_candidate")
+            stage_candidate = StageCandidateHint(
+                bundle_version=str(scd["bundle_version"]),
+                canonical_question=str(scd["canonical_question"]),
+                needed=bool(scd["needed"]),
+            )
         return GetResult(
-            cache_id=str(data["cache_id"]),
+            cache_id=cache_id_str,
             encrypted=encrypted,
             candidates=tuple(candidates),
             reason=cast(NoCandidatesReason, str(reason_raw)) if reason_raw is not None else None,
+            served_bundle_version=served_bundle_version,
+            served_bundle_id=served_bundle_id,
+            golden_lock=golden_lock,
+            stage_candidate=stage_candidate,
         )
     except SemcacheError:
         raise
@@ -775,11 +996,33 @@ def decode_versions_response(data: dict[str, Any]) -> BundleVersionsPage:
         for raw_item in _require_list(data["items"], "items"):
             raw = _require_dict(raw_item, "items[]")
             prev = raw.get("previous_version")
+            vlabel = raw.get("version_label")
+            cnote = raw.get("change_note")
+            vhash = raw.get("version_hash")
+            frozen = raw.get("frozen_for_review")
+            is_golden = raw.get("is_golden")
+            entry_count = raw.get("entry_count")
+            raw_docs = raw.get("documents")
+            docs = (
+                tuple(
+                    _parse_document_manifest(_require_dict(d, "documents[]"))
+                    for d in cast(list[Any], raw_docs)
+                )
+                if isinstance(raw_docs, list)
+                else ()
+            )
             items.append(
                 BundleVersionRecord(
                     bundle_version=str(raw["bundle_version"]),
                     first_seen_at=str(raw["first_seen_at"]),
                     previous_version=str(prev) if prev is not None else None,
+                    version_label=str(vlabel) if vlabel is not None else None,
+                    change_note=str(cnote) if cnote is not None else None,
+                    frozen_for_review=bool(frozen) if frozen is not None else False,
+                    is_golden=bool(is_golden) if is_golden is not None else False,
+                    entry_count=int(entry_count) if entry_count is not None else 0,
+                    version_hash=str(vhash) if vhash is not None else None,
+                    documents=docs,
                 )
             )
         nc = data.get("next_cursor")
@@ -921,6 +1164,13 @@ def decode_list_entries_response(
                     question=question,
                 )
             exp = raw.get("expires_at")
+            rev_raw = raw.get("revision")
+            trust_raw = raw.get("trust_status")
+            v_at = raw.get("verified_at")
+            v_by = _parse_actor(raw.get("verified_by"))
+            v_rsn = raw.get("verification_reason")
+            hits_raw = raw.get("hits_30d")
+            pending_raw = raw.get("pending_v2_update")
             items.append(
                 EntryRecord(
                     id=str(raw["id"]),
@@ -933,7 +1183,16 @@ def decode_list_entries_response(
                     created_at=str(raw["created_at"]),
                     updated_at=str(raw["updated_at"]),
                     expires_at=str(exp) if exp is not None else None,
-                    revision=int(raw.get("revision", 1)),
+                    revision=int(rev_raw) if rev_raw is not None else 1,
+                    trust_status=cast(TrustStatus, str(trust_raw))
+                    if trust_raw is not None
+                    else "auto_cached",
+                    verified_at=str(v_at) if v_at is not None else None,
+                    verified_by=v_by,
+                    verification_reason=str(v_rsn) if v_rsn is not None else None,
+                    provenance=_parse_provenance(raw.get("provenance")),
+                    hits_30d=int(hits_raw) if hits_raw is not None else 0,
+                    pending_v2_update=bool(pending_raw) if pending_raw is not None else False,
                 )
             )
         nc = data.get("next_cursor")
@@ -973,12 +1232,41 @@ def decode_list_bundles_response(data: dict[str, Any]) -> ListBundlesPage:
         items: list[BundleSummaryRecord] = []
         for raw_item in _require_list(data["items"], "items"):
             raw = _require_dict(raw_item, "items[]")
+            title = raw.get("title")
+            desc = raw.get("description")
+            owner_team = raw.get("owner_team")
+            raw_tags = raw.get("tags")
+            tags = (
+                tuple(str(t) for t in cast(list[Any], raw_tags))
+                if isinstance(raw_tags, list)
+                else ()
+            )
+            gv = raw.get("golden_version")
+            pending_count = raw.get("pending_version_count")
+            verified_count = raw.get("verified_entry_count")
+            raw_docs = raw.get("documents")
+            docs = (
+                tuple(
+                    _parse_document_manifest(_require_dict(d, "documents[]"))
+                    for d in cast(list[Any], raw_docs)
+                )
+                if isinstance(raw_docs, list)
+                else ()
+            )
             items.append(
                 BundleSummaryRecord(
                     bundle_id=str(raw["bundle_id"]),
                     created_at=str(raw["created_at"]),
                     version_count=int(raw["version_count"]),
                     entry_count=int(raw["entry_count"]),
+                    title=str(title) if title is not None else None,
+                    description=str(desc) if desc is not None else None,
+                    owner_team=str(owner_team) if owner_team is not None else None,
+                    tags=tags,
+                    golden_version=str(gv) if gv is not None else None,
+                    pending_version_count=int(pending_count) if pending_count is not None else 0,
+                    verified_entry_count=int(verified_count) if verified_count is not None else 0,
+                    documents=docs,
                 )
             )
         nc = data.get("next_cursor")
@@ -988,6 +1276,528 @@ def decode_list_bundles_response(data: dict[str, Any]) -> ListBundlesPage:
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("bundles", exc) from exc
+
+
+def build_upsert_bundle_metadata_payload(
+    *,
+    bundle_id: str,
+    title: str | None,
+    description: str | None,
+    tags: Sequence[str] | None,
+    owner_team: str | None,
+    bundle_version: str | None,
+    version_label: str | None,
+    change_note: str | None,
+    documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id}
+    if title is not None:
+        payload["title"] = title
+    if description is not None:
+        payload["description"] = description
+    if tags is not None:
+        payload["tags"] = list(tags)
+    if owner_team is not None:
+        payload["owner_team"] = owner_team
+    if bundle_version is not None:
+        payload["bundle_version"] = bundle_version
+    if version_label is not None:
+        payload["version_label"] = version_label
+    if change_note is not None:
+        payload["change_note"] = change_note
+    if documents is not None:
+        payload["documents"] = [serialize_document_manifest(d) for d in documents]
+    return payload
+
+
+def decode_bundle_metadata_response(data: dict[str, Any]) -> BundleMetadataResponse:
+    try:
+        bver = data.get("bundle_version")
+        return BundleMetadataResponse(
+            cache_id=str(data["cache_id"]),
+            bundle_id=str(data["bundle_id"]),
+            updated=bool(data["updated"]),
+            bundle_version=str(bver) if bver is not None else None,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("bundles/metadata", exc) from exc
+
+
+def build_golden_lock_payload(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    expected_version_hash: str | None,
+    reason: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id, "bundle_version": bundle_version}
+    if expected_version_hash is not None:
+        payload["expected_version_hash"] = expected_version_hash
+    if reason is not None:
+        payload["reason"] = reason
+    return payload
+
+
+def build_golden_freeze_payload(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    reason: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id, "bundle_version": bundle_version}
+    if reason is not None:
+        payload["reason"] = reason
+    return payload
+
+
+def build_golden_review_payload(
+    *,
+    bundle_id: str,
+    candidate_version: str,
+    include_answers: bool,
+    status_filter: Sequence[GoldenReviewStatus] | None,
+    match: str | None,
+    limit: int | None,
+    cursor: str | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "candidate_version": candidate_version,
+        "include_answers": include_answers,
+    }
+    if status_filter is not None:
+        payload["status_filter"] = list(status_filter)
+    if match is not None:
+        payload["match"] = match
+    if limit is not None:
+        payload["limit"] = limit
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def build_golden_copy_version_payload(
+    *,
+    bundle_id: str,
+    from_version: str,
+    to_version: str,
+    questions: Sequence[str] | None,
+    overwrite: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "from_version": from_version,
+        "to_version": to_version,
+    }
+    if questions is not None:
+        payload["questions"] = list(questions)
+    if overwrite:
+        payload["overwrite"] = True
+    return payload
+
+
+def build_golden_approve_payload(
+    *,
+    bundle_id: str,
+    bundle_version: str,
+    expected_version_hash: str,
+    expected_golden_version: str | None,
+    expected_lock_revision: int | None,
+    allow_missing_keys: bool,
+    reason: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "bundle_id": bundle_id,
+        "bundle_version": bundle_version,
+        "expected_version_hash": expected_version_hash,
+    }
+    if expected_golden_version is not None:
+        payload["expected_golden_version"] = expected_golden_version
+    if expected_lock_revision is not None:
+        payload["expected_lock_revision"] = expected_lock_revision
+    if allow_missing_keys:
+        payload["allow_missing_keys"] = True
+    if reason is not None:
+        payload["reason"] = reason
+    return payload
+
+
+def build_golden_unlock_payload(
+    *,
+    bundle_id: str,
+    expected_golden_version: str | None,
+    expected_lock_revision: int | None,
+    reason: str | None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id}
+    if expected_golden_version is not None:
+        payload["expected_golden_version"] = expected_golden_version
+    if expected_lock_revision is not None:
+        payload["expected_lock_revision"] = expected_lock_revision
+    if reason is not None:
+        payload["reason"] = reason
+    return payload
+
+
+def build_golden_status_payload(*, bundle_id: str, consistent: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id}
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def build_golden_list_payload(
+    *,
+    match: str | None,
+    pending_only: bool,
+    limit: int | None,
+    cursor: str | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {}
+    if match is not None:
+        payload["match"] = match
+    if pending_only:
+        payload["pending_only"] = True
+    if limit is not None:
+        payload["limit"] = limit
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def build_golden_history_payload(
+    *,
+    bundle_id: str,
+    limit: int | None,
+    cursor: str | None,
+    consistent: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"bundle_id": bundle_id}
+    if limit is not None:
+        payload["limit"] = limit
+    if cursor is not None:
+        payload["cursor"] = cursor
+    if consistent:
+        payload["consistent"] = True
+    return payload
+
+
+def _parse_golden_lock_record(data: dict[str, Any]) -> GoldenLockRecord:
+    gv = data.get("golden_version")
+    vh = data.get("version_hash")
+    la = data.get("locked_at")
+    lb = _parse_actor(data.get("locked_by"))
+    rsn = data.get("reason")
+    return GoldenLockRecord(
+        cache_id=str(data["cache_id"]),
+        bundle_id=str(data["bundle_id"]),
+        locked=bool(data["locked"]),
+        lock_revision=int(data["lock_revision"]),
+        entry_count=int(data["entry_count"]),
+        golden_version=str(gv) if gv is not None else None,
+        version_hash=str(vh) if vh is not None else None,
+        locked_at=str(la) if la is not None else None,
+        locked_by=lb,
+        reason=str(rsn) if rsn is not None else None,
+    )
+
+
+def decode_golden_lock_record(data: dict[str, Any]) -> GoldenLockRecord:
+    try:
+        return _parse_golden_lock_record(data)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock", exc) from exc
+
+
+def decode_golden_freeze_response(data: dict[str, Any]) -> GoldenFreezeResponse:
+    try:
+        fa = data.get("frozen_at")
+        return GoldenFreezeResponse(
+            cache_id=str(data["cache_id"]),
+            bundle_id=str(data["bundle_id"]),
+            bundle_version=str(data["bundle_version"]),
+            frozen_for_review=bool(data["frozen_for_review"]),
+            version_hash=str(data["version_hash"]),
+            entry_count=int(data["entry_count"]),
+            frozen_at=str(fa) if fa is not None else None,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/freeze", exc) from exc
+
+
+def _parse_pending_version_summary(raw: dict[str, Any]) -> PendingVersionSummary:
+    vl = raw.get("version_label")
+    cn = raw.get("change_note")
+    return PendingVersionSummary(
+        bundle_version=str(raw["bundle_version"]),
+        entry_count=int(raw["entry_count"]),
+        first_seen_at=str(raw["first_seen_at"]),
+        frozen_for_review=bool(raw["frozen_for_review"]),
+        version_hash=str(raw["version_hash"]),
+        version_label=str(vl) if vl is not None else None,
+        change_note=str(cn) if cn is not None else None,
+    )
+
+
+def decode_golden_status_response(data: dict[str, Any]) -> GoldenStatusResponse:
+    try:
+        lock = _parse_golden_lock_record(data)
+        raw_pending = data.get("pending_versions")
+        pending = (
+            tuple(
+                _parse_pending_version_summary(_require_dict(p, "pending_versions[]"))
+                for p in cast(list[Any], raw_pending)
+            )
+            if isinstance(raw_pending, list)
+            else ()
+        )
+        return GoldenStatusResponse(lock=lock, pending_versions=pending)
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/status", exc) from exc
+
+
+def decode_golden_list_response(data: dict[str, Any]) -> GoldenListPage:
+    try:
+        items: list[GoldenLockStatusSummary] = []
+        for raw_item in _require_list(data["items"], "items"):
+            raw = _require_dict(raw_item, "items[]")
+            title = raw.get("title")
+            newest_raw = raw.get("newest_pending_version")
+            newest = (
+                _parse_pending_version_summary(_require_dict(newest_raw, "newest_pending_version"))
+                if newest_raw is not None
+                else None
+            )
+            items.append(
+                GoldenLockStatusSummary(
+                    bundle_id=str(raw["bundle_id"]),
+                    golden_version=str(raw["golden_version"]),
+                    lock_revision=int(raw["lock_revision"]),
+                    entry_count=int(raw["entry_count"]),
+                    locked_at=str(raw["locked_at"]),
+                    pending_version_count=int(raw["pending_version_count"]),
+                    title=str(title) if title is not None else None,
+                    newest_pending_version=newest,
+                )
+            )
+        nc = data.get("next_cursor")
+        return GoldenListPage(
+            items=tuple(items),
+            next_cursor=str(nc) if nc is not None else None,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/list", exc) from exc
+
+
+def decode_golden_history_response(data: dict[str, Any]) -> GoldenHistoryPage:
+    try:
+        items: list[GoldenLockHistoryRecord] = []
+        for raw_item in _require_list(data["items"], "items"):
+            raw = _require_dict(raw_item, "items[]")
+            fv = raw.get("from_version")
+            tv = raw.get("to_version")
+            vh = raw.get("version_hash")
+            act = _parse_actor(raw.get("actor"))
+            rsn = raw.get("reason")
+            items.append(
+                GoldenLockHistoryRecord(
+                    id=str(raw["id"]),
+                    action=cast(GoldenLockAction, str(raw["action"])),
+                    lock_revision=int(raw["lock_revision"]),
+                    created_at=str(raw["created_at"]),
+                    from_version=str(fv) if fv is not None else None,
+                    to_version=str(tv) if tv is not None else None,
+                    version_hash=str(vh) if vh is not None else None,
+                    actor=act,
+                    reason=str(rsn) if rsn is not None else None,
+                )
+            )
+        nc = data.get("next_cursor")
+        return GoldenHistoryPage(
+            items=tuple(items),
+            next_cursor=str(nc) if nc is not None else None,
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/history", exc) from exc
+
+
+def decode_golden_copy_version_response(data: dict[str, Any]) -> GoldenCopyVersionResponse:
+    try:
+        return GoldenCopyVersionResponse(
+            cache_id=str(data["cache_id"]),
+            bundle_id=str(data["bundle_id"]),
+            from_version=str(data["from_version"]),
+            to_version=str(data["to_version"]),
+            copied_count=int(data["copied_count"]),
+            skipped_count=int(data["skipped_count"]),
+            to_version_hash=str(data["to_version_hash"]),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/copy-version", exc) from exc
+
+
+def decode_golden_approve_response(data: dict[str, Any]) -> GoldenApproveResponse:
+    try:
+        lock = _parse_golden_lock_record(data)
+        return GoldenApproveResponse(
+            lock=lock,
+            previous_golden_version=str(data["previous_golden_version"]),
+            action=cast(GoldenLockAction, str(data["action"])),
+            missing_keys_count=int(data["missing_keys_count"]),
+        )
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/approve", exc) from exc
+
+
+def decode_golden_review_response(
+    data: dict[str, Any],
+    *,
+    keyring: Keyring | None,
+    cache_id: str,
+    include_answers: bool,
+) -> GoldenReviewResponse:
+    try:
+        encrypted = bool(data["encrypted"])
+        raw_items = _require_list(data["items"], "items")
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/review", exc) from exc
+
+    has_answer = include_answers or any(
+        isinstance(raw_item, dict)
+        and (
+            (
+                isinstance(cast(dict[str, Any], raw_item).get("golden"), dict)
+                and cast(dict[str, Any], cast(dict[str, Any], raw_item)["golden"]).get("answer")
+                is not None
+            )
+            or (
+                isinstance(cast(dict[str, Any], raw_item).get("candidate"), dict)
+                and cast(dict[str, Any], cast(dict[str, Any], raw_item)["candidate"]).get("answer")
+                is not None
+            )
+        )
+        for raw_item in raw_items
+    )
+    if has_answer:
+        _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
+
+    try:
+        bundle_id = str(data["bundle_id"])
+        raw_sum = _require_dict(data["summary"], "summary")
+        summary = GoldenReviewSummary(
+            golden_version=str(raw_sum["golden_version"]),
+            golden_version_hash=str(raw_sum["golden_version_hash"]),
+            candidate_version=str(raw_sum["candidate_version"]),
+            candidate_version_hash=str(raw_sum["candidate_version_hash"]),
+            candidate_frozen_for_review=bool(raw_sum["candidate_frozen_for_review"]),
+            golden_entry_count=int(raw_sum["golden_entry_count"]),
+            candidate_entry_count=int(raw_sum["candidate_entry_count"]),
+            unchanged_count=int(raw_sum["unchanged_count"]),
+            changed_count=int(raw_sum["changed_count"]),
+            missing_in_candidate_count=int(raw_sum["missing_in_candidate_count"]),
+            added_in_candidate_count=int(raw_sum["added_in_candidate_count"]),
+            ready_to_approve=bool(raw_sum["ready_to_approve"]),
+        )
+
+        doc_diffs: list[DocumentDiffItem] = []
+        raw_dd = data.get("document_diffs")
+        if isinstance(raw_dd, list):
+            for entry in cast(list[Any], raw_dd):
+                dd = _require_dict(entry, "document_diffs[]")
+                from_raw = dd.get("from")
+                to_raw = dd.get("to")
+                doc_diffs.append(
+                    DocumentDiffItem(
+                        doc_key=str(dd["doc_key"]),
+                        status=cast(DocumentDiffStatus, str(dd["status"])),
+                        from_doc=_parse_document_manifest(_require_dict(from_raw, "from"))
+                        if from_raw is not None
+                        else None,
+                        to_doc=_parse_document_manifest(_require_dict(to_raw, "to"))
+                        if to_raw is not None
+                        else None,
+                    )
+                )
+
+        def _parse_side(raw_side: Any, version: str, question: str) -> GoldenReviewSide | None:
+            if raw_side is None:
+                return None
+            sd = _require_dict(raw_side, "review_side")
+            raw_ans = sd.get("answer")
+            ans: str | None = str(raw_ans) if raw_ans is not None else None
+            if encrypted and keyring is not None and ans is not None:
+                ans = _decrypt_answer_b64(
+                    ans,
+                    keyring=keyring,
+                    cache_id=cache_id,
+                    bundle_id=bundle_id,
+                    bundle_version=version,
+                    question=question,
+                )
+            trust_raw = sd.get("trust_status")
+            return GoldenReviewSide(
+                answer=ans,
+                answer_digest=str(sd["answer_digest"]),
+                answer_bytes=int(sd["answer_bytes"]),
+                etag=str(sd["etag"]),
+                revision=int(sd["revision"]),
+                trust_status=cast(TrustStatus, str(trust_raw))
+                if trust_raw is not None
+                else "auto_cached",
+                updated_at=str(sd["updated_at"]),
+            )
+
+        items: list[GoldenReviewItem] = []
+        for raw_item in raw_items:
+            it = _require_dict(raw_item, "items[]")
+            q = str(it["question"])
+            td_raw = it.get("text_diff")
+            text_diff: TextDiffPayload | None = None
+            if isinstance(td_raw, dict):
+                tdd = cast(dict[str, Any], td_raw)
+                segs = tuple(
+                    TextDiffSegment(
+                        op=cast(TextDiffOp, str(_require_dict(s, "segments[]")["op"])),
+                        text=str(_require_dict(s, "segments[]")["text"]),
+                    )
+                    for s in _require_list(tdd["segments"], "segments")
+                )
+                text_diff = TextDiffPayload(
+                    changed=bool(tdd["changed"]),
+                    granularity=cast(TextDiffGranularity, str(tdd["granularity"])),
+                    segments=segs,
+                    inserted_chars=int(tdd["inserted_chars"]),
+                    deleted_chars=int(tdd["deleted_chars"]),
+                )
+            items.append(
+                GoldenReviewItem(
+                    question=q,
+                    status=cast(GoldenReviewStatus, str(it["status"])),
+                    golden=_parse_side(it.get("golden"), summary.golden_version, q),
+                    candidate=_parse_side(it.get("candidate"), summary.candidate_version, q),
+                    text_diff=text_diff,
+                )
+            )
+        nc = data.get("next_cursor")
+        return GoldenReviewResponse(
+            cache_id=str(data["cache_id"]),
+            encrypted=encrypted,
+            bundle_id=bundle_id,
+            summary=summary,
+            document_diffs=tuple(doc_diffs),
+            items=tuple(items),
+            next_cursor=str(nc) if nc is not None else None,
+        )
+    except SemcacheError:
+        raise
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise _decode_error("golden-lock/review", exc) from exc
 
 
 def paginate_sync(

@@ -1,23 +1,35 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from semcache_sdk._http import normalize_cache_id
 from semcache_sdk.crypto import Keyring
 from semcache_sdk.models import (
     INHERIT,
     AsyncOnObserveCallback,
+    BundleMetadataResponse,
     BundleSummaryRecord,
     BundleVersionRecord,
     BundleVersionsPage,
     CacheMode,
     DiffResult,
+    DocumentManifestEntry,
+    EntryProvenance,
     EntryRecord,
     GetOrSetOutcome,
     GetResult,
+    GoldenApproveResponse,
+    GoldenCopyVersionResponse,
+    GoldenFreezeResponse,
+    GoldenHistoryPage,
+    GoldenListPage,
+    GoldenLockRecord,
+    GoldenReviewResponse,
+    GoldenReviewStatus,
+    GoldenStatusResponse,
     InheritType,
     ListBundlesPage,
     ListEntriesResult,
@@ -32,6 +44,20 @@ from semcache_sdk.models import (
 
 if TYPE_CHECKING:
     from semcache_sdk.client import AsyncClient, Client
+
+
+def _resolve_required_version(
+    explicit: str | None,
+    bound: str | None,
+    *,
+    param_name: str = "bundle_version",
+) -> str:
+    resolved = bound if explicit is None else explicit
+    if resolved is None:
+        raise ValueError(
+            f"{param_name} is required when the bundle handle is not bound to a version"
+        )
+    return resolved
 
 
 class CacheHandle:
@@ -100,6 +126,7 @@ class CacheHandle:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
     ) -> GetResult:
         return self._client.get(
             self._cache_id,
@@ -108,6 +135,7 @@ class CacheHandle:
             question=question,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
             keyring=self._keyring,
         )
 
@@ -123,6 +151,8 @@ class CacheHandle:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
     ) -> SetResult:
         eff_expire_in, eff_expire_at = resolve_expiry(
             expire_in_seconds,
@@ -140,6 +170,8 @@ class CacheHandle:
             if_revision=if_revision,
             expire_in_seconds=eff_expire_in,
             expire_at=eff_expire_at,
+            provenance=provenance,
+            documents=documents,
             keyring=self._keyring,
         )
 
@@ -153,6 +185,9 @@ class CacheHandle:
         consistent: bool = False,
         mode: CacheMode | None = None,
         on_observe: OnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], ProducedAnswer] | None = None,
     ) -> GetOrSetOutcome:
         return self._client.get_or_set(
             self._cache_id,
@@ -165,6 +200,9 @@ class CacheHandle:
             default_expire_in_seconds=self._default_expire_in_seconds,
             mode=self._mode if mode is None else mode,
             on_observe=self._on_observe if on_observe is None else on_observe,
+            bypass_golden_lock=bypass_golden_lock,
+            documents=documents,
+            stage_candidate_produce=stage_candidate_produce,
         )
 
     def delete(
@@ -179,6 +217,13 @@ class CacheHandle:
             bundle_id=bundle_id,
             bundle_version=bundle_version,
             question=question,
+        )
+
+    def delete_version(self, bundle_id: str, bundle_version: str) -> bool:
+        return self._client.delete_version(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
         )
 
     def delete_bundle(self, bundle_id: str) -> bool:
@@ -318,6 +363,203 @@ class CacheHandle:
             cursor=cursor,
         )
 
+    def upsert_bundle_metadata(
+        self,
+        bundle_id: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        return self._client.upsert_bundle_metadata(
+            self._cache_id,
+            bundle_id=bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+
+    def golden_lock(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return self._client.golden_lock(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+
+    def golden_freeze(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        return self._client.golden_freeze(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+
+    def golden_unfreeze(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        return self._client.golden_unfreeze(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+
+    def golden_review(
+        self,
+        bundle_id: str,
+        candidate_version: str,
+        *,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenReviewResponse:
+        return self._client.golden_review(
+            self._cache_id,
+            bundle_id=bundle_id,
+            candidate_version=candidate_version,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+            keyring=self._keyring,
+        )
+
+    def golden_copy_version(
+        self,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        *,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        return self._client.golden_copy_version(
+            self._cache_id,
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+            questions=questions,
+            overwrite=overwrite,
+        )
+
+    def golden_approve(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        return self._client.golden_approve(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+
+    def golden_unlock(
+        self,
+        bundle_id: str,
+        *,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return self._client.golden_unlock(
+            self._cache_id,
+            bundle_id=bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+
+    def golden_status(
+        self,
+        bundle_id: str,
+        *,
+        consistent: bool = False,
+    ) -> GoldenStatusResponse:
+        return self._client.golden_status(
+            self._cache_id,
+            bundle_id=bundle_id,
+            consistent=consistent,
+        )
+
+    def golden_list(
+        self,
+        *,
+        match: str | None = None,
+        pending_only: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenListPage:
+        return self._client.golden_list(
+            self._cache_id,
+            match=match,
+            pending_only=pending_only,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
+    def golden_history(
+        self,
+        bundle_id: str,
+        *,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        return self._client.golden_history(
+            self._cache_id,
+            bundle_id=bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
 
 class BundleHandle:
     """Scoped synchronous handle bound to one `(cache_id, bundle_id, bundle_version)`."""
@@ -364,6 +606,7 @@ class BundleHandle:
         *,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
     ) -> GetResult:
         return self._cache.get(
             self._bundle_id,
@@ -371,6 +614,7 @@ class BundleHandle:
             bundle_version=self._bundle_version,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
         )
 
     def set(
@@ -383,6 +627,8 @@ class BundleHandle:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
     ) -> SetResult:
         return self._cache.set(
             self._bundle_id,
@@ -394,6 +640,8 @@ class BundleHandle:
             if_revision=if_revision,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
+            provenance=provenance,
+            documents=documents,
         )
 
     def get_or_set(
@@ -404,6 +652,9 @@ class BundleHandle:
         consistent: bool = False,
         mode: CacheMode | None = None,
         on_observe: OnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], ProducedAnswer] | None = None,
     ) -> GetOrSetOutcome:
         return self._cache.get_or_set(
             self._bundle_id,
@@ -413,6 +664,9 @@ class BundleHandle:
             consistent=consistent,
             mode=mode,
             on_observe=on_observe,
+            bypass_golden_lock=bypass_golden_lock,
+            documents=documents,
+            stage_candidate_produce=stage_candidate_produce,
         )
 
     def delete(self, question: str) -> bool:
@@ -421,6 +675,10 @@ class BundleHandle:
             question,
             bundle_version=self._bundle_version,
         )
+
+    def delete_version(self, bundle_version: str | None = None) -> bool:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return self._cache.delete_version(self._bundle_id, ver)
 
     def delete_all(self) -> bool:
         """Delete all entries across every version of this bundle."""
@@ -501,6 +759,163 @@ class BundleHandle:
             cursor=cursor,
         )
 
+    def upsert_bundle_metadata(
+        self,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        return self._cache.upsert_bundle_metadata(
+            self._bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=self._bundle_version if bundle_version is None else bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+
+    def golden_lock(
+        self,
+        bundle_version: str | None = None,
+        *,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return self._cache.golden_lock(
+            self._bundle_id,
+            ver,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+
+    def golden_freeze(
+        self,
+        bundle_version: str | None = None,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return self._cache.golden_freeze(self._bundle_id, ver, reason=reason)
+
+    def golden_unfreeze(
+        self,
+        bundle_version: str | None = None,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return self._cache.golden_unfreeze(self._bundle_id, ver, reason=reason)
+
+    def golden_review(
+        self,
+        candidate_version: str | None = None,
+        *,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenReviewResponse:
+        ver = _resolve_required_version(
+            candidate_version,
+            self._bundle_version,
+            param_name="candidate_version",
+        )
+        return self._cache.golden_review(
+            self._bundle_id,
+            ver,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
+    def golden_copy_version(
+        self,
+        from_version: str,
+        to_version: str | None = None,
+        *,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        target_ver = _resolve_required_version(
+            to_version,
+            self._bundle_version,
+            param_name="to_version",
+        )
+        return self._cache.golden_copy_version(
+            self._bundle_id,
+            from_version,
+            target_ver,
+            questions=questions,
+            overwrite=overwrite,
+        )
+
+    def golden_approve(
+        self,
+        bundle_version: str | None = None,
+        *,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return self._cache.golden_approve(
+            self._bundle_id,
+            ver,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+
+    def golden_unlock(
+        self,
+        *,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return self._cache.golden_unlock(
+            self._bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+
+    def golden_status(self, *, consistent: bool = False) -> GoldenStatusResponse:
+        return self._cache.golden_status(self._bundle_id, consistent=consistent)
+
+    def golden_history(
+        self,
+        *,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        return self._cache.golden_history(
+            self._bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
 
 class AsyncCacheHandle:
     """Scoped asynchronous handle bound to a single Semcache cache.
@@ -568,6 +983,7 @@ class AsyncCacheHandle:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
     ) -> GetResult:
         return await self._client.get(
             self._cache_id,
@@ -576,6 +992,7 @@ class AsyncCacheHandle:
             question=question,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
             keyring=self._keyring,
         )
 
@@ -591,6 +1008,8 @@ class AsyncCacheHandle:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
     ) -> SetResult:
         eff_expire_in, eff_expire_at = resolve_expiry(
             expire_in_seconds,
@@ -608,6 +1027,8 @@ class AsyncCacheHandle:
             if_revision=if_revision,
             expire_in_seconds=eff_expire_in,
             expire_at=eff_expire_at,
+            provenance=provenance,
+            documents=documents,
             keyring=self._keyring,
         )
 
@@ -621,6 +1042,10 @@ class AsyncCacheHandle:
         consistent: bool = False,
         mode: CacheMode | None = None,
         on_observe: AsyncOnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], Awaitable[ProducedAnswer]]
+        | None = None,
     ) -> GetOrSetOutcome:
         return await self._client.get_or_set(
             self._cache_id,
@@ -633,6 +1058,9 @@ class AsyncCacheHandle:
             default_expire_in_seconds=self._default_expire_in_seconds,
             mode=self._mode if mode is None else mode,
             on_observe=self._on_observe if on_observe is None else on_observe,
+            bypass_golden_lock=bypass_golden_lock,
+            documents=documents,
+            stage_candidate_produce=stage_candidate_produce,
         )
 
     async def delete(
@@ -647,6 +1075,13 @@ class AsyncCacheHandle:
             bundle_id=bundle_id,
             bundle_version=bundle_version,
             question=question,
+        )
+
+    async def delete_version(self, bundle_id: str, bundle_version: str) -> bool:
+        return await self._client.delete_version(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
         )
 
     async def delete_bundle(self, bundle_id: str) -> bool:
@@ -790,6 +1225,203 @@ class AsyncCacheHandle:
             cursor=cursor,
         )
 
+    async def upsert_bundle_metadata(
+        self,
+        bundle_id: str,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        return await self._client.upsert_bundle_metadata(
+            self._cache_id,
+            bundle_id=bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+
+    async def golden_lock(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return await self._client.golden_lock(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+
+    async def golden_freeze(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        return await self._client.golden_freeze(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+
+    async def golden_unfreeze(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        return await self._client.golden_unfreeze(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+
+    async def golden_review(
+        self,
+        bundle_id: str,
+        candidate_version: str,
+        *,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenReviewResponse:
+        return await self._client.golden_review(
+            self._cache_id,
+            bundle_id=bundle_id,
+            candidate_version=candidate_version,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+            keyring=self._keyring,
+        )
+
+    async def golden_copy_version(
+        self,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        *,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        return await self._client.golden_copy_version(
+            self._cache_id,
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+            questions=questions,
+            overwrite=overwrite,
+        )
+
+    async def golden_approve(
+        self,
+        bundle_id: str,
+        bundle_version: str,
+        *,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        return await self._client.golden_approve(
+            self._cache_id,
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+
+    async def golden_unlock(
+        self,
+        bundle_id: str,
+        *,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return await self._client.golden_unlock(
+            self._cache_id,
+            bundle_id=bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+
+    async def golden_status(
+        self,
+        bundle_id: str,
+        *,
+        consistent: bool = False,
+    ) -> GoldenStatusResponse:
+        return await self._client.golden_status(
+            self._cache_id,
+            bundle_id=bundle_id,
+            consistent=consistent,
+        )
+
+    async def golden_list(
+        self,
+        *,
+        match: str | None = None,
+        pending_only: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenListPage:
+        return await self._client.golden_list(
+            self._cache_id,
+            match=match,
+            pending_only=pending_only,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
+    async def golden_history(
+        self,
+        bundle_id: str,
+        *,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        return await self._client.golden_history(
+            self._cache_id,
+            bundle_id=bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
 
 class AsyncBundleHandle:
     """Scoped asynchronous handle bound to one `(cache_id, bundle_id, bundle_version)`."""
@@ -836,6 +1468,7 @@ class AsyncBundleHandle:
         *,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
     ) -> GetResult:
         return await self._cache.get(
             self._bundle_id,
@@ -843,6 +1476,7 @@ class AsyncBundleHandle:
             bundle_version=self._bundle_version,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
         )
 
     async def set(
@@ -855,6 +1489,8 @@ class AsyncBundleHandle:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
     ) -> SetResult:
         return await self._cache.set(
             self._bundle_id,
@@ -866,6 +1502,8 @@ class AsyncBundleHandle:
             if_revision=if_revision,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
+            provenance=provenance,
+            documents=documents,
         )
 
     async def get_or_set(
@@ -876,6 +1514,10 @@ class AsyncBundleHandle:
         consistent: bool = False,
         mode: CacheMode | None = None,
         on_observe: AsyncOnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], Awaitable[ProducedAnswer]]
+        | None = None,
     ) -> GetOrSetOutcome:
         return await self._cache.get_or_set(
             self._bundle_id,
@@ -885,6 +1527,9 @@ class AsyncBundleHandle:
             consistent=consistent,
             mode=mode,
             on_observe=on_observe,
+            bypass_golden_lock=bypass_golden_lock,
+            documents=documents,
+            stage_candidate_produce=stage_candidate_produce,
         )
 
     async def delete(self, question: str) -> bool:
@@ -893,6 +1538,10 @@ class AsyncBundleHandle:
             question,
             bundle_version=self._bundle_version,
         )
+
+    async def delete_version(self, bundle_version: str | None = None) -> bool:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return await self._cache.delete_version(self._bundle_id, ver)
 
     async def delete_all(self) -> bool:
         """Delete all entries across every version of this bundle."""
@@ -971,4 +1620,161 @@ class AsyncBundleHandle:
             self._bundle_id,
             page_size=page_size,
             cursor=cursor,
+        )
+
+    async def upsert_bundle_metadata(
+        self,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        return await self._cache.upsert_bundle_metadata(
+            self._bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=self._bundle_version if bundle_version is None else bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+
+    async def golden_lock(
+        self,
+        bundle_version: str | None = None,
+        *,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return await self._cache.golden_lock(
+            self._bundle_id,
+            ver,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+
+    async def golden_freeze(
+        self,
+        bundle_version: str | None = None,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return await self._cache.golden_freeze(self._bundle_id, ver, reason=reason)
+
+    async def golden_unfreeze(
+        self,
+        bundle_version: str | None = None,
+        *,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return await self._cache.golden_unfreeze(self._bundle_id, ver, reason=reason)
+
+    async def golden_review(
+        self,
+        candidate_version: str | None = None,
+        *,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenReviewResponse:
+        ver = _resolve_required_version(
+            candidate_version,
+            self._bundle_version,
+            param_name="candidate_version",
+        )
+        return await self._cache.golden_review(
+            self._bundle_id,
+            ver,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+
+    async def golden_copy_version(
+        self,
+        from_version: str,
+        to_version: str | None = None,
+        *,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        target_ver = _resolve_required_version(
+            to_version,
+            self._bundle_version,
+            param_name="to_version",
+        )
+        return await self._cache.golden_copy_version(
+            self._bundle_id,
+            from_version,
+            target_ver,
+            questions=questions,
+            overwrite=overwrite,
+        )
+
+    async def golden_approve(
+        self,
+        bundle_version: str | None = None,
+        *,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        ver = _resolve_required_version(bundle_version, self._bundle_version)
+        return await self._cache.golden_approve(
+            self._bundle_id,
+            ver,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+
+    async def golden_unlock(
+        self,
+        *,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        return await self._cache.golden_unlock(
+            self._bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+
+    async def golden_status(self, *, consistent: bool = False) -> GoldenStatusResponse:
+        return await self._cache.golden_status(self._bundle_id, consistent=consistent)
+
+    async def golden_history(
+        self,
+        *,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        return await self._cache.golden_history(
+            self._bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
         )

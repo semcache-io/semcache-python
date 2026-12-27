@@ -6,7 +6,8 @@ import hmac
 import os
 import struct
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, cast
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -240,4 +241,35 @@ def bundle_version(parts: Iterable[tuple[str, bytes | str]]) -> str:
         hasher.update(name_b)
         hasher.update(struct.pack(">Q", len(content_b)))
         hasher.update(content_b)
+    return f"sha256:{hasher.hexdigest()}"
+
+
+def bundle_version_from_manifest(documents: Iterable[Any]) -> str:
+    """Compute a deterministic, order-independent `sha256:<64-hex>` bundle version
+    from document manifest entries (`DocumentManifestEntry` or mapping dicts).
+
+    Produces the exact same digest across the Python, TypeScript, Go, and Rust Semcache SDKs.
+    """
+    keyed: list[tuple[bytes, bytes]] = []
+    for doc in documents:
+        if isinstance(doc, Mapping):
+            doc_map = cast(Mapping[str, Any], doc)
+            doc_id = doc_map.get("doc_id")
+            filename = str(doc_map.get("filename", ""))
+            content_hash = str(doc_map.get("hash", ""))
+        else:
+            doc_id = getattr(doc, "doc_id", None)
+            filename = str(getattr(doc, "filename", ""))
+            content_hash = str(getattr(doc, "hash", ""))
+        key_str = doc_id.strip() if isinstance(doc_id, str) and doc_id.strip() else filename.strip()
+        keyed.append((key_str.encode("utf-8"), content_hash.strip().encode("utf-8")))
+    keyed.sort()
+
+    hasher = hashlib.sha256()
+    hasher.update(b"semcache.bundle_manifest_version.v1\x00")
+    for key_b, hash_b in keyed:
+        hasher.update(struct.pack(">Q", len(key_b)))
+        hasher.update(key_b)
+        hasher.update(struct.pack(">Q", len(hash_b)))
+        hasher.update(hash_b)
     return f"sha256:{hasher.hexdigest()}"

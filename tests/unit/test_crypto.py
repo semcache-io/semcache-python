@@ -8,8 +8,10 @@ import pytest
 from cryptography.exceptions import InvalidTag
 
 from semcache_sdk import (
+    DocumentManifestEntry,
     Keyring,
     bundle_version,
+    bundle_version_from_manifest,
     decrypt_envelope,
     derive_key_id,
     encrypt_envelope,
@@ -185,3 +187,61 @@ def test_should_compute_deterministic_order_independent_bundle_version() -> None
     assert expected != different_content
     assert expected != different_name
     assert utf8_ver == utf8_reordered
+
+
+def test_should_compute_deterministic_order_independent_bundle_version_from_manifest() -> None:
+    import hashlib
+    import struct
+
+    doc_a = DocumentManifestEntry(
+        filename="refunds.pdf",
+        hash="sha256:aaa111",
+        size_bytes=2048,
+        doc_id="refund-doc",
+    )
+    doc_b = DocumentManifestEntry(
+        filename="addendum.pdf",
+        hash="sha256:bbb222",
+        size_bytes=512,
+    )
+    doc_b_blank_id = {
+        "doc_id": "   ",
+        "filename": " addendum.pdf ",
+        "hash": " sha256:bbb222 ",
+        "size_bytes": 512,
+    }
+
+    v_ab = bundle_version_from_manifest([doc_a, doc_b])
+    v_ba = bundle_version_from_manifest([doc_b, doc_a])
+    v_mixed_gen = bundle_version_from_manifest(d for d in (doc_b_blank_id, doc_a))
+    assert v_ab == v_ba == v_mixed_gen
+    assert v_ab.startswith("sha256:")
+    assert len(v_ab) == 7 + 64
+
+    # Cross-check exact wire digest formula (`semcache.bundle_manifest_version.v1\x00`).
+    h = hashlib.sha256()
+    h.update(b"semcache.bundle_manifest_version.v1\x00")
+    for key, digest in sorted([("refund-doc", "sha256:aaa111"), ("addendum.pdf", "sha256:bbb222")]):
+        kb = key.encode("utf-8")
+        db = digest.encode("utf-8")
+        h.update(struct.pack(">Q", len(kb)))
+        h.update(kb)
+        h.update(struct.pack(">Q", len(db)))
+        h.update(db)
+    assert v_ab == f"sha256:{h.hexdigest()}"
+
+    # Changing a hash or doc_id produces a distinct version.
+    doc_a_changed = DocumentManifestEntry(
+        filename="refunds.pdf",
+        hash="sha256:ccc333",
+        size_bytes=2048,
+        doc_id="refund-doc",
+    )
+    assert bundle_version_from_manifest([doc_a_changed, doc_b]) != v_ab
+
+    # Multibyte UTF-8 keys sort deterministically regardless of input order.
+    utf8_a = DocumentManifestEntry(filename="合同.pdf", hash="sha256:111", size_bytes=10)
+    utf8_b = DocumentManifestEntry(filename="café.pdf", hash="sha256:222", size_bytes=20)
+    assert bundle_version_from_manifest([utf8_a, utf8_b]) == bundle_version_from_manifest(
+        [utf8_b, utf8_a]
+    )

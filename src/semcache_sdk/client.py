@@ -4,9 +4,10 @@ import asyncio
 import importlib.metadata
 import inspect
 import logging
+import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
@@ -19,14 +20,33 @@ from semcache_sdk._http import (
     RegionEndpointCache,
     build_delete_payload,
     build_get_payload,
+    build_golden_approve_payload,
+    build_golden_copy_version_payload,
+    build_golden_freeze_payload,
+    build_golden_history_payload,
+    build_golden_list_payload,
+    build_golden_lock_payload,
+    build_golden_review_payload,
+    build_golden_status_payload,
+    build_golden_unlock_payload,
     build_list_bundles_payload,
     build_list_entries_payload,
     build_set_payload,
+    build_upsert_bundle_metadata_payload,
     compute_backoff,
+    decode_bundle_metadata_response,
     decode_delete_response,
     decode_diff_response,
     decode_error_response,
     decode_get_response,
+    decode_golden_approve_response,
+    decode_golden_copy_version_response,
+    decode_golden_freeze_response,
+    decode_golden_history_response,
+    decode_golden_list_response,
+    decode_golden_lock_record,
+    decode_golden_review_response,
+    decode_golden_status_response,
     decode_json_object,
     decode_list_bundles_response,
     decode_list_entries_response,
@@ -52,17 +72,29 @@ from semcache_sdk.models import (
     INHERIT,
     MAX_QUESTION_CHARS,
     AsyncOnObserveCallback,
+    BundleMetadataResponse,
     BundleSummaryRecord,
     BundleVersionRecord,
     BundleVersionsPage,
     CacheMode,
     Candidate,
     DiffResult,
+    DocumentManifestEntry,
+    EntryProvenance,
     EntryRecord,
     GetOrSetHit,
     GetOrSetMiss,
     GetOrSetOutcome,
     GetResult,
+    GoldenApproveResponse,
+    GoldenCopyVersionResponse,
+    GoldenFreezeResponse,
+    GoldenHistoryPage,
+    GoldenListPage,
+    GoldenLockRecord,
+    GoldenReviewResponse,
+    GoldenReviewStatus,
+    GoldenStatusResponse,
     InheritType,
     ListBundlesPage,
     ListEntriesResult,
@@ -336,6 +368,7 @@ class Client:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
         keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
     ) -> GetResult:
@@ -347,6 +380,7 @@ class Client:
             question=question,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
         )
         data = self._request_json(
             "POST",
@@ -377,6 +411,8 @@ class Client:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
         keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
         _allow_retry: bool = True,
@@ -395,6 +431,8 @@ class Client:
             if_revision=if_revision,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
+            provenance=provenance,
+            documents=documents,
         )
         data = self._request_json(
             "POST",
@@ -424,6 +462,25 @@ class Client:
                 bundle_version=bundle_version,
                 question=question,
             ),
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
+        )
+        return decode_delete_response(data)
+
+    def delete_version(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+    ) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete-version",
+            {"bundle_id": bundle_id, "bundle_version": bundle_version},
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
@@ -670,6 +727,316 @@ class Client:
             to_version=to_version,
         )
 
+    def upsert_bundle_metadata(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_upsert_bundle_metadata_payload(
+            bundle_id=bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/bundles/metadata",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_bundle_metadata_response(data)
+
+    def golden_lock(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_lock_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/lock",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_lock_record(data)
+
+    def golden_freeze(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_freeze_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/freeze",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_freeze_response(data)
+
+    def golden_unfreeze(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_freeze_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/unfreeze",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_freeze_response(data)
+
+    def golden_review(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        candidate_version: str,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None | InheritType = INHERIT,
+    ) -> GoldenReviewResponse:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
+        payload = build_golden_review_payload(
+            bundle_id=bundle_id,
+            candidate_version=candidate_version,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/review",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_review_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            include_answers=include_answers,
+        )
+
+    def golden_copy_version(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_copy_version_payload(
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+            questions=questions,
+            overwrite=overwrite,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/copy-version",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_copy_version_response(data)
+
+    def golden_approve(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_approve_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/approve",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_approve_response(data)
+
+    def golden_unlock(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_unlock_payload(
+            bundle_id=bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/unlock",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_lock_record(data)
+
+    def golden_status(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        consistent: bool = False,
+    ) -> GoldenStatusResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_status_payload(bundle_id=bundle_id, consistent=consistent)
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/status",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_status_response(data)
+
+    def golden_list(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        pending_only: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenListPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_list_payload(
+            match=match,
+            pending_only=pending_only,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/list",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_list_response(data)
+
+    def golden_history(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_history_payload(
+            bundle_id=bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/history",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_history_response(data)
+
     def get_or_set(
         self,
         cache_id: str | uuid.UUID,
@@ -683,6 +1050,9 @@ class Client:
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: OnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], ProducedAnswer] | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
@@ -705,6 +1075,7 @@ class Client:
                     question=clean_question,
                     k=1,
                     consistent=consistent,
+                    bypass_golden_lock=bypass_golden_lock,
                     keyring=keyring,
                     _timeout=self._get_timeout,
                 )
@@ -783,6 +1154,8 @@ class Client:
                         answer=produced.answer,
                         expire_in_seconds=expire_in_seconds,
                         expire_at=expire_at,
+                        provenance=produced.provenance,
+                        documents=documents,
                         keyring=keyring,
                         _timeout=self._get_timeout,
                         _allow_retry=False,
@@ -828,11 +1201,51 @@ class Client:
                 question=clean_question,
                 k=1,
                 consistent=consistent,
+                bypass_golden_lock=bypass_golden_lock,
                 keyring=keyring,
                 _timeout=self._get_timeout,
             )
             if res.candidates:
                 best = res.candidates[0]
+                hint = res.stage_candidate
+                if hint is not None and hint.needed and stage_candidate_produce is not None:
+                    stage_bundle = res.served_bundle_id or bundle_id
+                    stage_docs = list(documents) if documents is not None else None
+                    hook = stage_candidate_produce
+                    prev_answer = best.answer
+
+                    def _stage_bg() -> None:
+                        try:
+                            staged = hook(hint.canonical_question, prev_answer)
+                            if staged.cacheable and not _is_blank_answer(staged.answer):
+                                stage_exp_in, stage_exp_at = resolve_expiry(
+                                    staged.expire_in_seconds,
+                                    staged.expire_at,
+                                    default_expire_in_seconds,
+                                )
+                                self.set(
+                                    cache_id,
+                                    bundle_id=stage_bundle,
+                                    bundle_version=hint.bundle_version,
+                                    question=hint.canonical_question,
+                                    answer=staged.answer,
+                                    only_if_new=True,
+                                    expire_in_seconds=stage_exp_in,
+                                    expire_at=stage_exp_at,
+                                    provenance=staged.provenance,
+                                    documents=stage_docs,
+                                    keyring=keyring,
+                                    _allow_retry=False,
+                                )
+                        except SemcacheError as err:
+                            if err.status == 409:
+                                logger.debug("candidate version staging skipped on 409: %s", err)
+                            else:
+                                logger.warning("candidate version staging set failed: %s", err)
+                        except Exception as err:
+                            logger.warning("candidate version staging hook failed: %s", err)
+
+                    threading.Thread(target=_stage_bg, daemon=True).start()
                 return GetOrSetHit(
                     answer=best.answer,
                     matched_question=best.question,
@@ -878,6 +1291,8 @@ class Client:
                 answer=produced.answer,
                 expire_in_seconds=expire_in_seconds,
                 expire_at=expire_at,
+                provenance=produced.provenance,
+                documents=documents,
                 keyring=keyring,
                 _timeout=self._get_timeout,
                 _allow_retry=False,
@@ -929,6 +1344,7 @@ class AsyncClient:
         self._retry = policy
         self._follow_region_redirects = follow_region_redirects
         self._region_endpoints = RegionEndpointCache()
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         self._http = httpx2.AsyncClient(
             base_url=base_url,
             headers=_default_headers(api_key),
@@ -947,6 +1363,12 @@ class AsyncClient:
         return self._keyring
 
     async def aclose(self) -> None:
+        if self._bg_tasks:
+            pending = list(self._bg_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_tasks.clear()
         await self._http.aclose()
 
     async def __aenter__(self) -> AsyncClient:
@@ -1081,6 +1503,7 @@ class AsyncClient:
         bundle_version: str | None = None,
         k: int | None = 1,
         consistent: bool = False,
+        bypass_golden_lock: bool = False,
         keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
     ) -> GetResult:
@@ -1092,6 +1515,7 @@ class AsyncClient:
             question=question,
             k=k,
             consistent=consistent,
+            bypass_golden_lock=bypass_golden_lock,
         )
         data = await self._request_json(
             "POST",
@@ -1122,6 +1546,8 @@ class AsyncClient:
         if_revision: int | None = None,
         expire_in_seconds: int | None = None,
         expire_at: datetime | str | None = None,
+        provenance: EntryProvenance | Mapping[str, Any] | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
         keyring: Keyring | None | InheritType = INHERIT,
         _timeout: float | None = None,
         _allow_retry: bool = True,
@@ -1140,6 +1566,8 @@ class AsyncClient:
             if_revision=if_revision,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
+            provenance=provenance,
+            documents=documents,
         )
         data = await self._request_json(
             "POST",
@@ -1169,6 +1597,25 @@ class AsyncClient:
                 bundle_version=bundle_version,
                 question=question,
             ),
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+            idempotency_key=str(uuid.uuid4()),
+        )
+        return decode_delete_response(data)
+
+    async def delete_version(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+    ) -> bool:
+        cid = normalize_cache_id(cache_id)
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/delete-version",
+            {"bundle_id": bundle_id, "bundle_version": bundle_version},
             retryable=True,
             timeout=self._call_timeout,
             cache_id=cid,
@@ -1417,6 +1864,316 @@ class AsyncClient:
             to_version=to_version,
         )
 
+    async def upsert_bundle_metadata(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        owner_team: str | None = None,
+        bundle_version: str | None = None,
+        version_label: str | None = None,
+        change_note: str | None = None,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+    ) -> BundleMetadataResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_upsert_bundle_metadata_payload(
+            bundle_id=bundle_id,
+            title=title,
+            description=description,
+            tags=tags,
+            owner_team=owner_team,
+            bundle_version=bundle_version,
+            version_label=version_label,
+            change_note=change_note,
+            documents=documents,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/bundles/metadata",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_bundle_metadata_response(data)
+
+    async def golden_lock(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        expected_version_hash: str | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_lock_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            reason=reason,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/lock",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_lock_record(data)
+
+    async def golden_freeze(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_freeze_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/freeze",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_freeze_response(data)
+
+    async def golden_unfreeze(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        reason: str | None = None,
+    ) -> GoldenFreezeResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_freeze_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            reason=reason,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/unfreeze",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_freeze_response(data)
+
+    async def golden_review(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        candidate_version: str,
+        include_answers: bool = True,
+        status_filter: Sequence[GoldenReviewStatus] | None = None,
+        match: str | None = None,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+        keyring: Keyring | None | InheritType = INHERIT,
+    ) -> GoldenReviewResponse:
+        cid = normalize_cache_id(cache_id)
+        effective_keyring = self._keyring if isinstance(keyring, InheritType) else keyring
+        payload = build_golden_review_payload(
+            bundle_id=bundle_id,
+            candidate_version=candidate_version,
+            include_answers=include_answers,
+            status_filter=status_filter,
+            match=match,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/review",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_review_response(
+            data,
+            keyring=effective_keyring,
+            cache_id=cid,
+            include_answers=include_answers,
+        )
+
+    async def golden_copy_version(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        from_version: str,
+        to_version: str,
+        questions: Sequence[str] | None = None,
+        overwrite: bool = False,
+    ) -> GoldenCopyVersionResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_copy_version_payload(
+            bundle_id=bundle_id,
+            from_version=from_version,
+            to_version=to_version,
+            questions=questions,
+            overwrite=overwrite,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/copy-version",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_copy_version_response(data)
+
+    async def golden_approve(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        bundle_version: str,
+        expected_version_hash: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        allow_missing_keys: bool = False,
+        reason: str | None = None,
+    ) -> GoldenApproveResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_approve_payload(
+            bundle_id=bundle_id,
+            bundle_version=bundle_version,
+            expected_version_hash=expected_version_hash,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            allow_missing_keys=allow_missing_keys,
+            reason=reason,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/approve",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_approve_response(data)
+
+    async def golden_unlock(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        expected_golden_version: str | None = None,
+        expected_lock_revision: int | None = None,
+        reason: str | None = None,
+    ) -> GoldenLockRecord:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_unlock_payload(
+            bundle_id=bundle_id,
+            expected_golden_version=expected_golden_version,
+            expected_lock_revision=expected_lock_revision,
+            reason=reason,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/unlock",
+            payload,
+            retryable=False,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_lock_record(data)
+
+    async def golden_status(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        consistent: bool = False,
+    ) -> GoldenStatusResponse:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_status_payload(bundle_id=bundle_id, consistent=consistent)
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/status",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_status_response(data)
+
+    async def golden_list(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        match: str | None = None,
+        pending_only: bool = False,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenListPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_list_payload(
+            match=match,
+            pending_only=pending_only,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/list",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_list_response(data)
+
+    async def golden_history(
+        self,
+        cache_id: str | uuid.UUID,
+        *,
+        bundle_id: str,
+        limit: int | None = 50,
+        cursor: str | None = None,
+        consistent: bool = False,
+    ) -> GoldenHistoryPage:
+        cid = normalize_cache_id(cache_id)
+        payload = build_golden_history_payload(
+            bundle_id=bundle_id,
+            limit=limit,
+            cursor=cursor,
+            consistent=consistent,
+        )
+        data = await self._request_json(
+            "POST",
+            f"/v1/caches/{cid}/golden-lock/history",
+            payload,
+            retryable=True,
+            timeout=self._call_timeout,
+            cache_id=cid,
+        )
+        return decode_golden_history_response(data)
+
     async def get_or_set(
         self,
         cache_id: str | uuid.UUID,
@@ -1430,6 +2187,10 @@ class AsyncClient:
         default_expire_in_seconds: int | None = None,
         mode: CacheMode = "active",
         on_observe: AsyncOnObserveCallback | None = None,
+        bypass_golden_lock: bool = False,
+        documents: Sequence[DocumentManifestEntry | Mapping[str, Any]] | None = None,
+        stage_candidate_produce: Callable[[str, str | None], Awaitable[ProducedAnswer]]
+        | None = None,
     ) -> GetOrSetOutcome:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
@@ -1452,6 +2213,7 @@ class AsyncClient:
                         question=clean_question,
                         k=1,
                         consistent=consistent,
+                        bypass_golden_lock=bypass_golden_lock,
                         keyring=keyring,
                         _timeout=self._get_timeout,
                     )
@@ -1540,6 +2302,8 @@ class AsyncClient:
                         answer=produced.answer,
                         expire_in_seconds=expire_in_seconds,
                         expire_at=expire_at,
+                        provenance=produced.provenance,
+                        documents=documents,
                         keyring=keyring,
                         _timeout=self._get_timeout,
                         _allow_retry=False,
@@ -1585,11 +2349,53 @@ class AsyncClient:
                 question=clean_question,
                 k=1,
                 consistent=consistent,
+                bypass_golden_lock=bypass_golden_lock,
                 keyring=keyring,
                 _timeout=self._get_timeout,
             )
             if res.candidates:
                 best = res.candidates[0]
+                hint = res.stage_candidate
+                if hint is not None and hint.needed and stage_candidate_produce is not None:
+                    stage_bundle = res.served_bundle_id or bundle_id
+                    stage_docs = list(documents) if documents is not None else None
+                    hook = stage_candidate_produce
+                    prev_answer = best.answer
+
+                    async def _stage_bg() -> None:
+                        try:
+                            staged = await hook(hint.canonical_question, prev_answer)
+                            if staged.cacheable and not _is_blank_answer(staged.answer):
+                                stage_exp_in, stage_exp_at = resolve_expiry(
+                                    staged.expire_in_seconds,
+                                    staged.expire_at,
+                                    default_expire_in_seconds,
+                                )
+                                await self.set(
+                                    cache_id,
+                                    bundle_id=stage_bundle,
+                                    bundle_version=hint.bundle_version,
+                                    question=hint.canonical_question,
+                                    answer=staged.answer,
+                                    only_if_new=True,
+                                    expire_in_seconds=stage_exp_in,
+                                    expire_at=stage_exp_at,
+                                    provenance=staged.provenance,
+                                    documents=stage_docs,
+                                    keyring=keyring,
+                                    _allow_retry=False,
+                                )
+                        except SemcacheError as err:
+                            if err.status == 409:
+                                logger.debug("candidate version staging skipped on 409: %s", err)
+                            else:
+                                logger.warning("candidate version staging set failed: %s", err)
+                        except Exception as err:
+                            logger.warning("candidate version staging hook failed: %s", err)
+
+                    task = asyncio.create_task(_stage_bg())
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 return GetOrSetHit(
                     answer=best.answer,
                     matched_question=best.question,
@@ -1635,6 +2441,8 @@ class AsyncClient:
                 answer=produced.answer,
                 expire_in_seconds=expire_in_seconds,
                 expire_at=expire_at,
+                provenance=produced.provenance,
+                documents=documents,
                 keyring=keyring,
                 _timeout=self._get_timeout,
                 _allow_retry=False,
