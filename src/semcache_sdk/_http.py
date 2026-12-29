@@ -349,6 +349,17 @@ def validate_concurrency(concurrency: int) -> int:
     return concurrency
 
 
+_MAX_U64 = (1 << 64) - 1
+
+
+def validate_if_revision(if_revision: int | None) -> None:
+    if if_revision is None:
+        return
+    raw: Any = if_revision
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > _MAX_U64:
+        raise ValueError("if_revision must be >= 1 and <= 2**64 - 1")
+
+
 def validate_set_options(
     *,
     only_if_new: bool,
@@ -358,8 +369,7 @@ def validate_set_options(
     expire_at: datetime | str | None,
 ) -> None:
     validate_expiry_options(expire_in_seconds, expire_at)
-    if if_revision is not None and (isinstance(if_revision, bool) or if_revision < 1):
-        raise ValueError("if_revision must be >= 1")
+    validate_if_revision(if_revision)
     preconditions = (
         int(bool(only_if_new)) + int(if_match is not None) + int(if_revision is not None)
     )
@@ -814,13 +824,17 @@ def build_delete_payload(
     bundle_id: str,
     bundle_version: str | None,
     question: str,
+    if_revision: int | None = None,
 ) -> dict[str, Any]:
+    validate_if_revision(if_revision)
     payload: dict[str, Any] = {
         "bundle_id": bundle_id,
         "question": sanitize_question(question),
     }
     if bundle_version is not None:
         payload["bundle_version"] = bundle_version
+    if if_revision is not None:
+        payload["if_revision"] = if_revision
     return payload
 
 

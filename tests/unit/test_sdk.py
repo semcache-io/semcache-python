@@ -2344,3 +2344,98 @@ async def test_should_decode_unavailable_miss_reason_for_sync_and_async_get_and_
         agot = await aclient.get(CACHE_ID, bundle_id="b1", question="Q?")
         assert agot.candidates == ()
         assert agot.reason == "unavailable"
+
+
+async def test_should_support_guarded_delete_and_preserve_unguarded_callers() -> None:
+    captured: list[tuple[dict[str, Any], str | None]] = []
+    return_503 = False
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body: dict[str, Any] = json.loads(req.content.decode("utf-8"))
+        captured.append((body, req.headers.get("idempotency-key")))
+        if return_503:
+            return httpx2.Response(
+                503,
+                headers={"content-type": "application/problem+json"},
+                json={"kind": "unavailable", "detail": "temporary"},
+            )
+        deleted = body.get("if_revision") != 99
+        return httpx2.Response(200, json={"cache_id": CACHE_ID, "deleted": deleted})
+
+    retry = RetryPolicy(max_attempts=3, initial_backoff=0.005, max_backoff=0.01)
+    bad_revisions: list[Any] = [0, -1, True, False, 1.5, "2", 1 << 64]
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=retry,
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        for bad in bad_revisions:
+            with pytest.raises(ValueError, match="if_revision"):
+                client.delete(CACHE_ID, bundle_id="b1", question="Q?", if_revision=bad)
+        assert captured == []
+
+        assert (
+            client.delete(
+                CACHE_ID,
+                bundle_id="  café / policy  ",
+                bundle_version=" v1 / α ",
+                question="  What is the SLA?  ",
+            )
+            is True
+        )
+        assert captured[-1][0] == {
+            "bundle_id": "  café / policy  ",
+            "bundle_version": " v1 / α ",
+            "question": "  What is the SLA?  ",
+        }
+        assert "if_revision" not in captured[-1][0]
+        assert captured[-1][1] is not None
+
+        assert (
+            client.delete(
+                CACHE_ID,
+                bundle_id="  café / policy  ",
+                bundle_version=" v1 / α ",
+                question="  What is the SLA?  ",
+                if_revision=99,
+            )
+            is False
+        )
+        assert len(captured) == 2
+        assert captured[-1][0]["if_revision"] == 99
+
+        max_u64 = (1 << 64) - 1
+        assert client.delete(CACHE_ID, bundle_id="b1", question="Q?", if_revision=max_u64) is True
+        assert captured[-1][0]["if_revision"] == max_u64
+
+        return_503 = True
+        with pytest.raises(SemcacheError) as exc:
+            client.delete(CACHE_ID, bundle_id="b1", question="Q?", if_revision=3)
+        assert exc.value.kind == "unavailable"
+        assert len(captured) == 4
+
+    return_503 = False
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=retry,
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        with pytest.raises(ValueError, match="if_revision"):
+            await aclient.delete(CACHE_ID, bundle_id="b1", question="Q?", if_revision=0)
+        assert len(captured) == 4
+
+        assert (
+            await aclient.delete(
+                CACHE_ID,
+                bundle_id="  café / policy  ",
+                bundle_version=" v1 / α ",
+                question="  What is the SLA?  ",
+                if_revision=99,
+            )
+            is False
+        )
+        assert len(captured) == 5
+        assert captured[-1][0]["if_revision"] == 99

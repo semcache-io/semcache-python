@@ -452,6 +452,7 @@ class Client:
         bundle_id: str,
         question: str,
         bundle_version: str | None = None,
+        if_revision: int | None = None,
     ) -> bool:
         cid = normalize_cache_id(cache_id)
         data = self._request_json(
@@ -461,8 +462,9 @@ class Client:
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
                 question=question,
+                if_revision=if_revision,
             ),
-            retryable=True,
+            retryable=(if_revision is None),
             timeout=self._call_timeout,
             cache_id=cid,
             idempotency_key=str(uuid.uuid4()),
@@ -1587,6 +1589,7 @@ class AsyncClient:
         bundle_id: str,
         question: str,
         bundle_version: str | None = None,
+        if_revision: int | None = None,
     ) -> bool:
         cid = normalize_cache_id(cache_id)
         data = await self._request_json(
@@ -1596,8 +1599,9 @@ class AsyncClient:
                 bundle_id=bundle_id,
                 bundle_version=bundle_version,
                 question=question,
+                if_revision=if_revision,
             ),
-            retryable=True,
+            retryable=(if_revision is None),
             timeout=self._call_timeout,
             cache_id=cid,
             idempotency_key=str(uuid.uuid4()),

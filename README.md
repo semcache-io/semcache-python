@@ -201,6 +201,9 @@ cache = client.cache(cache_id, default_expire_in_seconds=3600)
 # Uses cache default (3600s)
 cache.set("handbook", "What is the SLA?", "99.9% uptime.")
 
+# Delete only a reviewed revision (returns False if the entry changed)
+cache.delete("handbook", "What is the SLA?", if_revision=1)
+
 # Override with a shorter relative TTL
 cache.set("handbook", "What is today's status?", "All systems green.", expire_in_seconds=300)
 

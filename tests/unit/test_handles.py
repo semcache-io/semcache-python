@@ -537,3 +537,68 @@ async def test_should_allow_explicit_keyring_none_opt_out_for_plaintext_cache() 
         assert "answer_encrypted" not in recorded[-1][1]
         agot = await aplain.get("docs", "Q-async?")
         assert agot.candidates[0].answer == "plain-async"
+
+
+async def test_should_forward_if_revision_on_sync_and_async_handles() -> None:
+    sent: list[dict[str, Any]] = []
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        body: dict[str, Any] = json.loads(req.content.decode("utf-8"))
+        sent.append(body)
+        return httpx2.Response(
+            200,
+            json={"cache_id": CACHE_ID, "deleted": body.get("if_revision") != 7},
+        )
+
+    with Client(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as client:
+        cache = client.cache(CACHE_ID)
+        bundle = cache.bundle("  policy / α  ", " v2 ")
+
+        assert bundle.delete("  Refund window?  ") is True
+        assert sent[-1] == {
+            "bundle_id": "  policy / α  ",
+            "bundle_version": " v2 ",
+            "question": "  Refund window?  ",
+        }
+        assert "if_revision" not in sent[-1]
+
+        assert bundle.delete("  Refund window?  ", if_revision=7) is False
+        assert sent[-1]["if_revision"] == 7
+
+        assert (
+            cache.delete(
+                "  policy / α  ",
+                "  Refund window?  ",
+                bundle_version=" v2 ",
+                if_revision=8,
+            )
+            is True
+        )
+        assert sent[-1]["if_revision"] == 8
+
+    async with AsyncClient(
+        "http://localhost:8080",
+        "semc_test",
+        retry=RetryPolicy(max_attempts=1),
+        transport=httpx2.MockTransport(handler),
+    ) as aclient:
+        acache = aclient.cache(CACHE_ID)
+        abundle = acache.bundle("  policy / α  ", " v2 ")
+
+        assert await abundle.delete("  Refund window?  ", if_revision=7) is False
+        assert sent[-1]["if_revision"] == 7
+        assert (
+            await acache.delete(
+                "  policy / α  ",
+                "  Refund window?  ",
+                bundle_version=" v2 ",
+                if_revision=8,
+            )
+            is True
+        )
+        assert sent[-1]["if_revision"] == 8

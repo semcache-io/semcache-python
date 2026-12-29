@@ -211,12 +211,14 @@ class CacheHandle:
         question: str,
         *,
         bundle_version: str | None = None,
+        if_revision: int | None = None,
     ) -> bool:
         return self._client.delete(
             self._cache_id,
             bundle_id=bundle_id,
             bundle_version=bundle_version,
             question=question,
+            if_revision=if_revision,
         )
 
     def delete_version(self, bundle_id: str, bundle_version: str) -> bool:
@@ -669,11 +671,12 @@ class BundleHandle:
             stage_candidate_produce=stage_candidate_produce,
         )
 
-    def delete(self, question: str) -> bool:
+    def delete(self, question: str, *, if_revision: int | None = None) -> bool:
         return self._cache.delete(
             self._bundle_id,
             question,
             bundle_version=self._bundle_version,
+            if_revision=if_revision,
         )
 
     def delete_version(self, bundle_version: str | None = None) -> bool:
@@ -1069,12 +1072,14 @@ class AsyncCacheHandle:
         question: str,
         *,
         bundle_version: str | None = None,
+        if_revision: int | None = None,
     ) -> bool:
         return await self._client.delete(
             self._cache_id,
             bundle_id=bundle_id,
             bundle_version=bundle_version,
             question=question,
+            if_revision=if_revision,
         )
 
     async def delete_version(self, bundle_id: str, bundle_version: str) -> bool:
@@ -1532,11 +1537,12 @@ class AsyncBundleHandle:
             stage_candidate_produce=stage_candidate_produce,
         )
 
-    async def delete(self, question: str) -> bool:
+    async def delete(self, question: str, *, if_revision: int | None = None) -> bool:
         return await self._cache.delete(
             self._bundle_id,
             question,
             bundle_version=self._bundle_version,
+            if_revision=if_revision,
         )
 
     async def delete_version(self, bundle_version: str | None = None) -> bool:
