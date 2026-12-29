@@ -268,6 +268,7 @@ class BundleSummaryRecord:
     pending_version_count: int = 0
     verified_entry_count: int = 0
     documents: tuple[DocumentManifestEntry, ...] = ()
+    metadata_revision: str = ""
 
 
 @dataclass(frozen=True, slots=True)

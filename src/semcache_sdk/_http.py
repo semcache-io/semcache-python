@@ -1253,6 +1253,7 @@ def decode_list_bundles_response(data: dict[str, Any]) -> ListBundlesPage:
                 if isinstance(raw_docs, list)
                 else ()
             )
+            metadata_rev = raw.get("metadata_revision")
             items.append(
                 BundleSummaryRecord(
                     bundle_id=str(raw["bundle_id"]),
@@ -1267,6 +1268,7 @@ def decode_list_bundles_response(data: dict[str, Any]) -> ListBundlesPage:
                     pending_version_count=int(pending_count) if pending_count is not None else 0,
                     verified_entry_count=int(verified_count) if verified_count is not None else 0,
                     documents=docs,
+                    metadata_revision=str(metadata_rev) if metadata_rev is not None else "",
                 )
             )
         nc = data.get("next_cursor")
