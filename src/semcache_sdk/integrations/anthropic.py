@@ -20,6 +20,7 @@ from semcache_sdk.models import (
     CacheMode,
     OnObserveCallback,
     ProducedAnswer,
+    validate_expiry_options,
 )
 
 _CACHEABLE_STOP_REASONS = frozenset({"end_turn", "stop_sequence"})
@@ -91,6 +92,7 @@ def cached_anthropic_message(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Cache an Anthropic Messages API call (`client.messages.create(...)`) by bundle & version."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     if create_kwargs.get("stream") is True:
         raise ValueError(
             "stream=True is not supported by cached_anthropic_message; "
@@ -134,6 +136,7 @@ async def async_cached_anthropic_message(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Async counterpart to `cached_anthropic_message` for `AsyncAnthropic`."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     if create_kwargs.get("stream") is True:
         raise ValueError(
             "stream=True is not supported by async_cached_anthropic_message; "

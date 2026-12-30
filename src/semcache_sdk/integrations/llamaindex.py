@@ -23,6 +23,7 @@ from semcache_sdk.models import (
     GetOrSetHit,
     OnObserveCallback,
     ProducedAnswer,
+    validate_expiry_options,
 )
 
 
@@ -92,6 +93,7 @@ class SemcacheQueryEngine:
         mode: CacheMode | None = None,
         on_observe: OnObserveCallback | None = None,
     ) -> None:
+        validate_expiry_options(expire_in_seconds, expire_at)
         self._engine = query_engine
         self._bundle = resolve_sync_bundle(
             target,
@@ -206,6 +208,7 @@ class AsyncSemcacheQueryEngine:
         mode: CacheMode | None = None,
         on_observe: AsyncOnObserveCallback | None = None,
     ) -> None:
+        validate_expiry_options(expire_in_seconds, expire_at)
         self._engine = query_engine
         self._bundle = resolve_async_bundle(
             target,

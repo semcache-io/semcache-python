@@ -1061,6 +1061,29 @@ class Client:
         clean_question = sanitize_question(question)
         if len(clean_question) > MAX_QUESTION_CHARS:
             produced = produce()
+            if effective_mode == "observe":
+                cid = normalize_cache_id(cache_id)
+                effective_version = (
+                    DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+                )
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=clean_question,
+                    hit=False,
+                    live_answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    lookup_latency_ms=0,
+                )
+                _safe_invoke_sync_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    observed=event,
+                )
             return GetOrSetMiss(answer=produced.answer, stored=False, degraded=False)
 
         if effective_mode == "observe":
@@ -2201,6 +2224,29 @@ class AsyncClient:
         clean_question = sanitize_question(question)
         if len(clean_question) > MAX_QUESTION_CHARS:
             produced = await produce()
+            if effective_mode == "observe":
+                cid = normalize_cache_id(cache_id)
+                effective_version = (
+                    DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
+                )
+                event = ObserveEvent(
+                    cache_id=cid,
+                    bundle_id=bundle_id,
+                    bundle_version=effective_version,
+                    question=clean_question,
+                    hit=False,
+                    live_answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    lookup_latency_ms=0,
+                )
+                await _safe_invoke_async_observe(on_observe, event)
+                return GetOrSetMiss(
+                    answer=produced.answer,
+                    stored=False,
+                    degraded=False,
+                    observed=event,
+                )
             return GetOrSetMiss(answer=produced.answer, stored=False, degraded=False)
 
         if effective_mode == "observe":

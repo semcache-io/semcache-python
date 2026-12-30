@@ -23,6 +23,7 @@ from semcache_sdk.models import (
     GetOrSetHit,
     OnObserveCallback,
     ProducedAnswer,
+    validate_expiry_options,
 )
 
 
@@ -80,6 +81,7 @@ def semcache_node(
     is `False`. Preserves all extra keys returned by `fn(state)` on cache misses and in
     `"observe"` mode.
     """
+    validate_expiry_options(expire_in_seconds, expire_at)
 
     @functools.wraps(fn)
     def _wrapped(state: dict[str, Any]) -> dict[str, Any]:
@@ -174,6 +176,7 @@ def async_semcache_node(
     metadata_key: str | None = "semcache",
 ) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
     """Async counterpart to `semcache_node` for async LangGraph nodes."""
+    validate_expiry_options(expire_in_seconds, expire_at)
 
     @functools.wraps(fn)
     async def _wrapped(state: dict[str, Any]) -> dict[str, Any]:
@@ -265,6 +268,7 @@ def semcache_tool(
 
     Works with LangChain `@tool`, LangGraph tools, PydanticAI, OpenAI Agents SDK, and CrewAI.
     """
+    validate_expiry_options(expire_in_seconds, expire_at)
 
     @functools.wraps(fn)
     def _wrapped(question: str) -> str:
@@ -298,6 +302,7 @@ def async_semcache_tool(
     on_observe: AsyncOnObserveCallback | None = None,
 ) -> Callable[[str], Awaitable[str]]:
     """Async counterpart to `semcache_tool` for async agent tools."""
+    validate_expiry_options(expire_in_seconds, expire_at)
 
     @functools.wraps(fn)
     async def _wrapped(question: str) -> str:

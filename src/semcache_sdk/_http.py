@@ -265,8 +265,13 @@ def _trusted_region_apex(hostname: str | None) -> str | None:
 
 def resolve_trusted_redirect_endpoint(candidate: str, configured_base_url: str) -> str | None:
     """Validate an HTTP 421 target endpoint before forwarding bearer credentials."""
-    target = urlparse(candidate.strip())
-    configured = urlparse(configured_base_url.strip())
+    try:
+        target = urlparse(candidate.strip())
+        configured = urlparse(configured_base_url.strip())
+        target_port = target.port
+        _ = configured.port
+    except ValueError:
+        return None
     if not target.scheme or not target.hostname or not configured.hostname:
         return None
     if target.username or target.password or target.query or target.fragment:
@@ -277,7 +282,7 @@ def resolve_trusted_redirect_endpoint(candidate: str, configured_base_url: str) 
         if target.scheme != configured.scheme or not _is_loopback_host(target.hostname):
             return None
         return f"{target.scheme}://{target.netloc}".rstrip("/")
-    if target.scheme != "https" or target.port is not None:
+    if target.scheme != "https" or target_port is not None:
         return None
     configured_apex = _trusted_region_apex(configured.hostname)
     target_apex = _trusted_region_apex(target.hostname)

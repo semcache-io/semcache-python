@@ -20,6 +20,7 @@ from semcache_sdk.models import (
     CacheMode,
     OnObserveCallback,
     ProducedAnswer,
+    validate_expiry_options,
 )
 
 
@@ -158,6 +159,7 @@ def cached_openai_response(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Cache an OpenAI Responses API call (`client.responses.create(...)`) by bundle & version."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
 
     def _produce() -> ProducedAnswer:
@@ -197,6 +199,7 @@ async def async_cached_openai_response(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Async counterpart to `cached_openai_response` for `AsyncOpenAI`."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
 
     async def _produce() -> ProducedAnswer:
@@ -236,6 +239,7 @@ def cached_openai_chat(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Cache an OpenAI Chat Completions call (`client.chat.completions.create(...)`)."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
 
     def _produce() -> ProducedAnswer:
@@ -275,6 +279,7 @@ async def async_cached_openai_chat(
     **create_kwargs: Any,
 ) -> CachedAnswer:
     """Async counterpart to `cached_openai_chat` for `AsyncOpenAI`."""
+    validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
 
     async def _produce() -> ProducedAnswer:
