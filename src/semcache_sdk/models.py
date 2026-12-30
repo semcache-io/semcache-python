@@ -202,6 +202,7 @@ class SetResult:
     stored: bool
     etag: str | None = None
     revision: int | None = None
+    bundle_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

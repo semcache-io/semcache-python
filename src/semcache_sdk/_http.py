@@ -985,11 +985,13 @@ def decode_set_response(data: dict[str, Any]) -> SetResult:
     try:
         etag_raw = data.get("etag")
         rev_raw = data.get("revision")
+        bv_raw = data.get("bundle_version")
         return SetResult(
             cache_id=str(data["cache_id"]),
             stored=bool(data["stored"]),
             etag=str(etag_raw) if etag_raw is not None else None,
             revision=int(rev_raw) if rev_raw is not None else None,
+            bundle_version=str(bv_raw) if bv_raw is not None else None,
         )
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise _decode_error("set", exc) from exc
