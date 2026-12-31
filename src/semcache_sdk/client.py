@@ -119,7 +119,7 @@ def _sdk_version() -> str:
     try:
         return importlib.metadata.version("semcache-sdk")
     except importlib.metadata.PackageNotFoundError:
-        return "0.4.0"
+        return "0.4.1"
 
 
 _USER_AGENT = f"semcache-python/{_sdk_version()}"
