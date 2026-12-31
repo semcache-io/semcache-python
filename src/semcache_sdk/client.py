@@ -60,6 +60,7 @@ from semcache_sdk._http import (
     paginate_async,
     paginate_sync,
     parse_json_bytes,
+    require_str_sequence,
     resolve_endpoint,
     resolve_trusted_redirect_endpoint,
     validate_concurrency,
@@ -522,7 +523,7 @@ class Client:
     ) -> dict[str, bool | SemcacheError]:
         workers = validate_concurrency(concurrency)
         cid = normalize_cache_id(cache_id)
-        unique_ids = list(dict.fromkeys(bundle_ids))
+        unique_ids = list(dict.fromkeys(require_str_sequence(bundle_ids, name="bundle_ids")))
         if not unique_ids:
             return {}
 
@@ -1069,7 +1070,7 @@ class Client:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
         clean_question = sanitize_question(question)
-        if len(clean_question) > MAX_QUESTION_CHARS:
+        if not clean_question.strip() or len(clean_question) > MAX_QUESTION_CHARS:
             produced = produce()
             if effective_mode == "observe":
                 cid = normalize_cache_id(cache_id)
@@ -1102,6 +1103,7 @@ class Client:
             started = time.monotonic()
             shadow_candidate: Candidate | None = None
             shadow_error: SemcacheError | None = None
+            shadow_undecryptable = 0
             try:
                 res = self.get(
                     cid,
@@ -1114,8 +1116,18 @@ class Client:
                     keyring=keyring,
                     _timeout=self._get_timeout,
                 )
+                shadow_undecryptable = res.undecryptable_count
                 if res.candidates:
                     shadow_candidate = res.candidates[0]
+                elif res.undecryptable_count > 0:
+                    shadow_error = SemcacheError(
+                        kind="internal",
+                        status=0,
+                        detail=(
+                            f"{res.undecryptable_count} cached answer(s) could not be decrypted "
+                            "with the configured keyring; skipping cache overwrite"
+                        ),
+                    )
             except SemcacheError as err:
                 logger.warning("observe-mode cache lookup failed: %s", err)
                 shadow_error = err
@@ -1134,6 +1146,7 @@ class Client:
                     degraded=True,
                     lookup_latency_ms=lookup_ms,
                     degrade_error=shadow_error,
+                    undecryptable_count=shadow_undecryptable,
                 )
                 _safe_invoke_sync_observe(on_observe, event)
                 return GetOrSetMiss(
@@ -1142,6 +1155,7 @@ class Client:
                     degraded=True,
                     degrade_error=shadow_error,
                     observed=event,
+                    undecryptable_count=shadow_undecryptable,
                 )
 
             if shadow_candidate is not None:
@@ -1228,6 +1242,7 @@ class Client:
             )
 
         degrade_error: SemcacheError | None = None
+        undecryptable_count = 0
         try:
             res = self.get(
                 cache_id,
@@ -1240,6 +1255,7 @@ class Client:
                 keyring=keyring,
                 _timeout=self._get_timeout,
             )
+            undecryptable_count = res.undecryptable_count
             if res.candidates:
                 best = res.candidates[0]
                 hint = res.stage_candidate
@@ -1289,6 +1305,15 @@ class Client:
                     matched_by=best.matched_by,
                     revision=best.revision,
                 )
+            if res.undecryptable_count > 0:
+                degrade_error = SemcacheError(
+                    kind="internal",
+                    status=0,
+                    detail=(
+                        f"{res.undecryptable_count} cached answer(s) could not be decrypted "
+                        "with the configured keyring; skipping cache overwrite"
+                    ),
+                )
         except SemcacheError as err:
             if not err.is_degradable():
                 raise
@@ -1306,6 +1331,7 @@ class Client:
                 stored=False,
                 degraded=degrade_error is not None,
                 degrade_error=degrade_error,
+                undecryptable_count=undecryptable_count,
             )
 
         stored = False
@@ -1682,7 +1708,7 @@ class AsyncClient:
     ) -> dict[str, bool | SemcacheError]:
         workers = validate_concurrency(concurrency)
         cid = normalize_cache_id(cache_id)
-        unique_ids = list(dict.fromkeys(bundle_ids))
+        unique_ids = list(dict.fromkeys(require_str_sequence(bundle_ids, name="bundle_ids")))
         if not unique_ids:
             return {}
         sem = asyncio.Semaphore(min(workers, len(unique_ids)))
@@ -2232,7 +2258,7 @@ class AsyncClient:
         validate_positive_seconds(default_expire_in_seconds, name="default_expire_in_seconds")
         effective_mode = validate_cache_mode(mode)
         clean_question = sanitize_question(question)
-        if len(clean_question) > MAX_QUESTION_CHARS:
+        if not clean_question.strip() or len(clean_question) > MAX_QUESTION_CHARS:
             produced = await produce()
             if effective_mode == "observe":
                 cid = normalize_cache_id(cache_id)
@@ -2263,7 +2289,9 @@ class AsyncClient:
             cid = normalize_cache_id(cache_id)
             effective_version = DEFAULT_BUNDLE_VERSION if bundle_version is None else bundle_version
 
-            async def _shadow_lookup() -> tuple[Candidate | None, SemcacheError | None, int]:
+            async def _shadow_lookup() -> tuple[
+                Candidate | None, SemcacheError | None, int, int
+            ]:
                 started = time.monotonic()
                 try:
                     res = await self.get(
@@ -2279,11 +2307,21 @@ class AsyncClient:
                     )
                     cand = res.candidates[0] if res.candidates else None
                     elapsed = max(0, int(round((time.monotonic() - started) * 1000)))
-                    return cand, None, elapsed
+                    if cand is None and res.undecryptable_count > 0:
+                        undec_err = SemcacheError(
+                            kind="internal",
+                            status=0,
+                            detail=(
+                                f"{res.undecryptable_count} cached answer(s) could not be "
+                                "decrypted with the configured keyring; skipping cache overwrite"
+                            ),
+                        )
+                        return None, undec_err, elapsed, res.undecryptable_count
+                    return cand, None, elapsed, res.undecryptable_count
                 except SemcacheError as err:
                     logger.warning("observe-mode async cache lookup failed: %s", err)
                     elapsed = max(0, int(round((time.monotonic() - started) * 1000)))
-                    return None, err, elapsed
+                    return None, err, elapsed, 0
 
             lookup_task = asyncio.create_task(_shadow_lookup())
             try:
@@ -2294,7 +2332,7 @@ class AsyncClient:
                     await lookup_task
                 raise
 
-            shadow_candidate, shadow_error, lookup_ms = await lookup_task
+            shadow_candidate, shadow_error, lookup_ms, shadow_undecryptable = await lookup_task
             if shadow_error is not None:
                 event = ObserveEvent(
                     cache_id=cid,
@@ -2307,6 +2345,7 @@ class AsyncClient:
                     degraded=True,
                     lookup_latency_ms=lookup_ms,
                     degrade_error=shadow_error,
+                    undecryptable_count=shadow_undecryptable,
                 )
                 await _safe_invoke_async_observe(on_observe, event)
                 return GetOrSetMiss(
@@ -2315,6 +2354,7 @@ class AsyncClient:
                     degraded=True,
                     degrade_error=shadow_error,
                     observed=event,
+                    undecryptable_count=shadow_undecryptable,
                 )
 
             if shadow_candidate is not None:
@@ -2401,6 +2441,7 @@ class AsyncClient:
             )
 
         degrade_error: SemcacheError | None = None
+        undecryptable_count = 0
         try:
             res = await self.get(
                 cache_id,
@@ -2413,6 +2454,7 @@ class AsyncClient:
                 keyring=keyring,
                 _timeout=self._get_timeout,
             )
+            undecryptable_count = res.undecryptable_count
             if res.candidates:
                 best = res.candidates[0]
                 hint = res.stage_candidate
@@ -2464,6 +2506,15 @@ class AsyncClient:
                     matched_by=best.matched_by,
                     revision=best.revision,
                 )
+            if res.undecryptable_count > 0:
+                degrade_error = SemcacheError(
+                    kind="internal",
+                    status=0,
+                    detail=(
+                        f"{res.undecryptable_count} cached answer(s) could not be decrypted "
+                        "with the configured keyring; skipping cache overwrite"
+                    ),
+                )
         except SemcacheError as err:
             if not err.is_degradable():
                 raise
@@ -2481,6 +2532,7 @@ class AsyncClient:
                 stored=False,
                 degraded=degrade_error is not None,
                 degrade_error=degrade_error,
+                undecryptable_count=undecryptable_count,
             )
 
         stored = False

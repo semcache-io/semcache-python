@@ -78,7 +78,8 @@ def resolve_sync_bundle(
 ) -> BundleHandle:
     if isinstance(target, BundleHandle):
         resolved_id = bundle_id if bundle_id is not None else target.bundle_id
-        resolved_ver = bundle_version if bundle_version is not None else target.bundle_version
+        inherited_ver = target.bundle_version if resolved_id == target.bundle_id else None
+        resolved_ver = bundle_version if bundle_version is not None else inherited_ver
         if resolved_id == target.bundle_id and resolved_ver == target.bundle_version:
             return target
         return target.cache_handle.bundle(resolved_id, resolved_ver)
@@ -95,7 +96,8 @@ def resolve_async_bundle(
 ) -> AsyncBundleHandle:
     if isinstance(target, AsyncBundleHandle):
         resolved_id = bundle_id if bundle_id is not None else target.bundle_id
-        resolved_ver = bundle_version if bundle_version is not None else target.bundle_version
+        inherited_ver = target.bundle_version if resolved_id == target.bundle_id else None
+        resolved_ver = bundle_version if bundle_version is not None else inherited_ver
         if resolved_id == target.bundle_id and resolved_ver == target.bundle_version:
             return target
         return target.cache_handle.bundle(resolved_id, resolved_ver)

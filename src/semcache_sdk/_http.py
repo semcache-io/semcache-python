@@ -85,6 +85,12 @@ logger = logging.getLogger("semcache_sdk")
 
 _T = TypeVar("_T")
 
+
+def require_str_sequence(value: Sequence[str], *, name: str) -> list[str]:
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"{name} must be a sequence of strings, not {type(value).__name__}")
+    return list(value)
+
 _STATUS_TO_KIND: dict[int, str] = {
     400: "invalid_input",
     401: "unauthorized",
@@ -964,6 +970,7 @@ def decode_get_response(
         effective_bundle_id = served_bundle_id if served_bundle_id is not None else bundle_id
 
         candidates: list[Candidate] = []
+        undecryptable_count = 0
         for raw_cand in raw_cands:
             parsed = _parse_candidate(
                 _require_dict(raw_cand, "candidates[]"),
@@ -975,6 +982,8 @@ def decode_get_response(
             )
             if parsed is not None:
                 candidates.append(parsed)
+            else:
+                undecryptable_count += 1
         reason_raw = data.get("reason")
         gl_raw = data.get("golden_lock")
         golden_lock: GoldenLockMeta | None = None
@@ -1002,6 +1011,7 @@ def decode_get_response(
             served_bundle_id=served_bundle_id,
             golden_lock=golden_lock,
             stage_candidate=stage_candidate,
+            undecryptable_count=undecryptable_count,
         )
     except SemcacheError:
         raise
@@ -1191,6 +1201,7 @@ def decode_list_entries_response(
         if has_answer:
             _check_encryption_contract(resp_encrypted=encrypted, has_keyring=keyring is not None)
         items: list[EntryRecord] = []
+        undecryptable_count = 0
         for raw_item in raw_items:
             raw = _require_dict(raw_item, "items[]")
             bid = str(raw["bundle_id"])
@@ -1199,7 +1210,7 @@ def decode_list_entries_response(
             raw_ans = raw.get("answer")
             answer: str | None = str(raw_ans) if raw_ans is not None else None
             if encrypted and keyring is not None and answer is not None:
-                answer = _decrypt_answer_b64(
+                decrypted = _decrypt_answer_b64(
                     answer,
                     keyring=keyring,
                     cache_id=cache_id,
@@ -1207,6 +1218,9 @@ def decode_list_entries_response(
                     bundle_version=bver,
                     question=question,
                 )
+                if decrypted is None:
+                    undecryptable_count += 1
+                answer = decrypted
             exp = raw.get("expires_at")
             rev_raw = raw.get("revision")
             trust_raw = raw.get("trust_status")
@@ -1245,6 +1259,7 @@ def decode_list_entries_response(
             encrypted=encrypted,
             items=tuple(items),
             next_cursor=str(nc) if nc is not None else None,
+            undecryptable_count=undecryptable_count,
         )
     except SemcacheError:
         raise
@@ -1342,7 +1357,7 @@ def build_upsert_bundle_metadata_payload(
     if description is not None:
         payload["description"] = description
     if tags is not None:
-        payload["tags"] = list(tags)
+        payload["tags"] = require_str_sequence(tags, name="tags")
     if owner_team is not None:
         payload["owner_team"] = owner_team
     if bundle_version is not None:
@@ -1413,7 +1428,7 @@ def build_golden_review_payload(
         "include_answers": include_answers,
     }
     if status_filter is not None:
-        payload["status_filter"] = list(status_filter)
+        payload["status_filter"] = require_str_sequence(status_filter, name="status_filter")
     if match is not None:
         payload["match"] = match
     if limit is not None:
@@ -1439,7 +1454,7 @@ def build_golden_copy_version_payload(
         "to_version": to_version,
     }
     if questions is not None:
-        payload["questions"] = list(questions)
+        payload["questions"] = require_str_sequence(questions, name="questions")
     if overwrite:
         payload["overwrite"] = True
     return payload

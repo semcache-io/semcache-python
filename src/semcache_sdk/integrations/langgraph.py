@@ -32,16 +32,21 @@ _P = ParamSpec("_P")
 
 def _bind_state_arg(
     sig: inspect.Signature, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> Mapping[str, Any] | None:
-    """Bind arbitrary LangGraph node `(state, config, ...)` args and return the state mapping."""
+) -> Any:
+    """Bind LangGraph node `(state, config, ...)` args and return state."""
     bound = sig.bind(*args, **kwargs)
     bound.apply_defaults()
-    if "state" in bound.arguments and isinstance(bound.arguments["state"], Mapping):
-        return cast(Mapping[str, Any], bound.arguments["state"])
+    if "state" in bound.arguments:
+        return bound.arguments["state"]
     for val in bound.arguments.values():
-        if isinstance(val, Mapping):
-            return cast(Mapping[str, Any], val)
+        return val
     return None
+
+
+def _state_get(state: Any, key: str) -> Any:
+    if isinstance(state, Mapping):
+        return cast(Mapping[str, Any], state).get(key)
+    return getattr(state, key, None)
 
 
 def _bind_tool_question(
@@ -81,10 +86,10 @@ def _metadata_dict(cached: CachedAnswer) -> dict[str, Any]:
     return meta
 
 
-def _extract_optional_str(state: Mapping[str, Any], key: str | None) -> str | None:
+def _extract_optional_str(state: Any, key: str | None) -> str | None:
     if not key:
         return None
-    val = state.get(key)
+    val = _state_get(state, key)
     if isinstance(val, str) and val.strip():
         return val.strip()
     return None
@@ -122,7 +127,7 @@ def semcache_node(
         state = _bind_state_arg(sig, args, kwargs)
         if state is None:
             return fn(*args, **kwargs)
-        if cacheable_key and state.get(cacheable_key) is False:
+        if cacheable_key and _state_get(state, cacheable_key) is False:
             return fn(*args, **kwargs)
 
         question = _extract_optional_str(state, question_key)
@@ -134,10 +139,13 @@ def semcache_node(
         if not question or not resolved_bundle_id:
             return fn(*args, **kwargs)
 
+        inherited_version = (
+            target.bundle_version
+            if isinstance(target, BundleHandle) and resolved_bundle_id == target.bundle_id
+            else None
+        )
         resolved_version = _extract_optional_str(state, bundle_version_key) or (
-            bundle_version
-            if bundle_version is not None
-            else (target.bundle_version if isinstance(target, BundleHandle) else None)
+            bundle_version if bundle_version is not None else inherited_version
         )
 
         cache_handle = target.cache_handle if isinstance(target, BundleHandle) else target
@@ -221,7 +229,7 @@ def async_semcache_node(
         state = _bind_state_arg(sig, args, kwargs)
         if state is None:
             return await fn(*args, **kwargs)
-        if cacheable_key and state.get(cacheable_key) is False:
+        if cacheable_key and _state_get(state, cacheable_key) is False:
             return await fn(*args, **kwargs)
 
         question = _extract_optional_str(state, question_key)
@@ -233,10 +241,13 @@ def async_semcache_node(
         if not question or not resolved_bundle_id:
             return await fn(*args, **kwargs)
 
+        inherited_version = (
+            target.bundle_version
+            if isinstance(target, AsyncBundleHandle) and resolved_bundle_id == target.bundle_id
+            else None
+        )
         resolved_version = _extract_optional_str(state, bundle_version_key) or (
-            bundle_version
-            if bundle_version is not None
-            else (target.bundle_version if isinstance(target, AsyncBundleHandle) else None)
+            bundle_version if bundle_version is not None else inherited_version
         )
 
         cache_handle = target.cache_handle if isinstance(target, AsyncBundleHandle) else target

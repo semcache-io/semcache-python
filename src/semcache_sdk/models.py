@@ -67,8 +67,9 @@ def validate_cache_mode(mode: CacheMode) -> CacheMode:
 def validate_positive_seconds(value: int | None, *, name: str) -> None:
     if value is None:
         return
-    if isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{name} must be > 0")
+    raw: Any = value
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(f"{name} must be a positive integer")
 
 
 def validate_expiry_options(
@@ -194,6 +195,7 @@ class GetResult:
     served_bundle_id: str | None = None
     golden_lock: GoldenLockMeta | None = None
     stage_candidate: StageCandidateHint | None = None
+    undecryptable_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +255,7 @@ class ListEntriesResult:
     encrypted: bool
     items: tuple[EntryRecord, ...]
     next_cursor: str | None = None
+    undecryptable_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +583,7 @@ class ObserveEvent:
     lookup_latency_ms: int | None = None
     degrade_error: SemcacheError | None = None
     store_error: SemcacheError | None = None
+    undecryptable_count: int = 0
 
 
 OnObserveCallback = Callable[[ObserveEvent], None]
@@ -609,6 +613,7 @@ class GetOrSetMiss:
     degrade_error: SemcacheError | None = None
     store_error: SemcacheError | None = None
     observed: ObserveEvent | None = None
+    undecryptable_count: int = 0
 
 
 GetOrSetOutcome = GetOrSetHit | GetOrSetMiss

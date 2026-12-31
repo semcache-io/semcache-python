@@ -142,6 +142,7 @@ Flip `SEMCACHE_MODE=active` when ready to serve verified hits in under 100 ms an
 All integrations are duck-typed with zero mandatory extra dependencies and work with both sync and async clients, `mode="observe"`, and client-side `Keyring` encryption:
 
 ```python
+import os
 from openai import OpenAI
 from anthropic import Anthropic
 from semcache_sdk import Client
@@ -234,10 +235,11 @@ from semcache_sdk import Client, Keyring
 # Generate a new 256-bit key once and store it in your secrets manager
 new_key_b64 = Keyring.generate_key_base64()
 
-# Configure active key and previous keys for zero-downtime key rotation
+# Configure active key and optional previous keys for zero-downtime key rotation
+previous_key = os.getenv("SEMCACHE_PREVIOUS_KEY")
 keyring = Keyring(
     current=os.environ["SEMCACHE_ENCRYPTION_KEY"],
-    previous=[os.environ["SEMCACHE_PREVIOUS_KEY"]],
+    previous=[previous_key] if previous_key else [],
 )
 
 # Attach at the client level or override per cache handle
@@ -245,7 +247,8 @@ with Client(api_key=os.environ["SEMCACHE_API_KEY"]) as client:
     secure_cache = client.cache(os.environ["SEMCACHE_ENCRYPTED_CACHE_ID"], keyring=keyring)
     secure_cache.set("contracts/acme", "What is the termination notice?", "30 days written notice.")
     hit = secure_cache.get("contracts/acme", "How much notice to terminate?")
-    print(hit.candidates[0].answer)
+    if hit.candidates:
+        print(hit.candidates[0].answer)
 ```
 
 ## Multi-Region
@@ -282,7 +285,7 @@ Best-effort writes after a cache miss catch `SemcacheError` and return `GetOrSet
 
 ## Plumbing API
 
-For direct, explicit control over every API call, use `Client` or `AsyncClient` directly. All 9 public endpoints are exposed:
+For direct, explicit control over core cache, bundle metadata, and Golden Lock calls, use `Client` or `AsyncClient` directly:
 
 | Method | Endpoint |
 |---|---|
@@ -291,10 +294,13 @@ For direct, explicit control over every API call, use `Client` or `AsyncClient` 
 | `set(cache_id, ...)` | `POST /v1/caches/{cache_id}/set` |
 | `delete(cache_id, ...)` | `POST /v1/caches/{cache_id}/delete` |
 | `delete_bundle(cache_id, ...)` | `POST /v1/caches/{cache_id}/delete-bundle` |
+| `delete_version(cache_id, ...)` | `POST /v1/caches/{cache_id}/delete-version` |
 | `diff(cache_id, ...)` | `POST /v1/caches/{cache_id}/diff` |
 | `list_entries(cache_id, ...)` | `POST /v1/caches/{cache_id}/entries` |
 | `list_bundles(cache_id, ...)` | `POST /v1/caches/{cache_id}/bundles` |
 | `bundle_versions(cache_id, ...)` | `POST /v1/caches/{cache_id}/versions` |
+| `upsert_bundle_metadata(cache_id, ...)` | `POST /v1/caches/{cache_id}/bundles/metadata` |
+| `golden_lock`, `golden_approve`, `golden_unlock`, `golden_freeze`, `golden_unfreeze`, `golden_status`, `golden_list`, `golden_review`, `golden_history`, `golden_copy_version` | `/v1/caches/{cache_id}/golden-lock/*` |
 
 Additional helpers available on clients and handles:
 - `get_or_set(...)` — read-through helper with `get_timeout`, graceful degradation, and best-effort write
