@@ -44,19 +44,42 @@ def _extract_query_text(query_or_bundle: Any) -> str:
     return str(query_or_bundle)
 
 
-def _extract_response_text(resp: Any) -> str:
+def _is_streaming_response(raw: Any) -> bool:
+    return hasattr(raw, "response_gen") or hasattr(raw, "async_response_gen")
+
+
+def _extract_response_text(resp: Any) -> tuple[str, bool]:
+    """Return `(display_text, is_plain_text)` from a LlamaIndex response.
+
+    Raises `ValueError` for streaming responses (`streaming=True`) so callers fail loudly
+    rather than receiving empty strings, and preserves `str(val)` without caching for
+    structured non-string responses such as `PydanticResponse`.
+    """
+    if _is_streaming_response(resp):
+        raise ValueError(
+            "SemcacheQueryEngine does not support streaming LlamaIndex responses "
+            "(streaming=True); call the underlying query engine directly for streams."
+        )
     if resp is None:
-        return ""
+        return "", False
     if isinstance(resp, str):
-        return resp
+        return resp, True
     if hasattr(resp, "response"):
         val = getattr(resp, "response", None)
-        return val if isinstance(val, str) else ""
-    return ""
+        if isinstance(val, str):
+            return val, True
+        if val is not None:
+            return str(val), False
+        return "", False
+    return str(resp), False
 
 
-def _is_cacheable_llamaindex_response(raw: Any, text: str) -> bool:
-    """Skip blank answers, LlamaIndex's 'Empty Response' placeholder, and empty retrievals."""
+def _is_cacheable_llamaindex_response(
+    raw: Any, text: str, *, is_plain_text: bool = True
+) -> bool:
+    """Skip non-string, blank, 'Empty Response', and zero-source LlamaIndex outputs."""
+    if not is_plain_text:
+        return False
     trimmed = text.strip()
     if not trimmed or trimmed == "Empty Response":
         return False
@@ -141,7 +164,7 @@ class SemcacheQueryEngine:
         question = _extract_query_text(str_or_query_bundle).strip()
         if not cacheable or not question:
             raw = self._engine.query(str_or_query_bundle)
-            text = _extract_response_text(raw)
+            text, _is_plain = _extract_response_text(raw)
             return CachedQueryResponse(
                 response=text,
                 cached=CachedAnswer(answer=text, hit=False, degraded=False, stored=False),
@@ -155,10 +178,10 @@ class SemcacheQueryEngine:
         def _produce() -> ProducedAnswer:
             raw = self._engine.query(str_or_query_bundle)
             raw_holder.append(raw)
-            text = _extract_response_text(raw)
+            text, is_plain = _extract_response_text(raw)
             return ProducedAnswer(
                 answer=text,
-                cacheable=_is_cacheable_llamaindex_response(raw, text),
+                cacheable=_is_cacheable_llamaindex_response(raw, text, is_plain_text=is_plain),
                 expire_in_seconds=self._expire_in_seconds,
                 expire_at=self._expire_at,
             )
@@ -256,7 +279,7 @@ class AsyncSemcacheQueryEngine:
         question = _extract_query_text(str_or_query_bundle).strip()
         if not cacheable or not question:
             raw = await self._engine.aquery(str_or_query_bundle)
-            text = _extract_response_text(raw)
+            text, _is_plain = _extract_response_text(raw)
             return CachedQueryResponse(
                 response=text,
                 cached=CachedAnswer(answer=text, hit=False, degraded=False, stored=False),
@@ -270,10 +293,10 @@ class AsyncSemcacheQueryEngine:
         async def _produce() -> ProducedAnswer:
             raw = await self._engine.aquery(str_or_query_bundle)
             raw_holder.append(raw)
-            text = _extract_response_text(raw)
+            text, is_plain = _extract_response_text(raw)
             return ProducedAnswer(
                 answer=text,
-                cacheable=_is_cacheable_llamaindex_response(raw, text),
+                cacheable=_is_cacheable_llamaindex_response(raw, text, is_plain_text=is_plain),
                 expire_in_seconds=self._expire_in_seconds,
                 expire_at=self._expire_at,
             )

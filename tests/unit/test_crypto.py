@@ -245,3 +245,16 @@ def test_should_compute_deterministic_order_independent_bundle_version_from_mani
     assert bundle_version_from_manifest([utf8_a, utf8_b]) == bundle_version_from_manifest(
         [utf8_b, utf8_a]
     )
+
+
+def test_should_trim_strictly_ascii_whitespace_and_reject_empty_manifest_fields() -> None:
+    # Cross-SDK canonical vector preserving U+FEFF, U+0085, and U+001F while trimming ASCII spaces.
+    digest = bundle_version_from_manifest(
+        [{"filename": " \t\ufeffa.pdf\u0085\r\n ", "hash": " \x1fsha256:123\x0b\x0c "}]
+    )
+    assert digest == "sha256:a7857e1343569aaf98c90b9c4f51778f5906d23794cf014b5731fc80e97331be"
+
+    with pytest.raises(ValueError, match="non-empty doc_id or filename"):
+        bundle_version_from_manifest([{"doc_id": "   ", "filename": "\t\r\n", "hash": "sha256:1"}])
+    with pytest.raises(ValueError, match="hash must not be empty"):
+        bundle_version_from_manifest([{"filename": "a.pdf", "hash": " \x0b\x0c "}])

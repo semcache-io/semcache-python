@@ -938,3 +938,88 @@ async def test_should_forward_arbitrary_tool_and_node_signatures_and_preserve_ra
         )
         assert aant.raw_response is not None
         assert len(recorded) > 0
+
+
+@pytest.mark.asyncio
+async def test_should_reject_streaming_and_preserve_structured_llamaindex_responses() -> None:
+    transport, recorded = _make_mock_transport()
+
+    class _StructuredPayload:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def __str__(self) -> str:
+            return f"structured:{self.label}"
+
+    class _StreamingEngine:
+        def query(self, str_or_query_bundle: Any) -> Any:
+            _ = str_or_query_bundle
+            return SimpleNamespace(response_gen=iter(["tok1", "tok2"]), source_nodes=["n1"])
+
+        async def aquery(self, str_or_query_bundle: Any) -> Any:
+            _ = str_or_query_bundle
+
+            async def _gen() -> Any:
+                yield "tok1"
+
+            return SimpleNamespace(async_response_gen=_gen(), source_nodes=["n1"])
+
+    class _StructuredEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def query(self, str_or_query_bundle: Any) -> Any:
+            _ = str_or_query_bundle
+            self.calls += 1
+            return SimpleNamespace(
+                response=_StructuredPayload(f"s{self.calls}"),
+                source_nodes=["doc-1"],
+            )
+
+        async def aquery(self, str_or_query_bundle: Any) -> Any:
+            _ = str_or_query_bundle
+            self.calls += 1
+            return SimpleNamespace(
+                response=_StructuredPayload(f"a{self.calls}"),
+                source_nodes=["doc-1"],
+            )
+
+    with Client(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as client:
+        cache = client.cache(CACHE_ID)
+        stream_eng = SemcacheQueryEngine(_StreamingEngine(), cache.bundle("llama-stream", "v1"))
+        with pytest.raises(ValueError, match="streaming LlamaIndex"):
+            stream_eng.query("Stream me?")
+
+        struct_raw = _StructuredEngine()
+        struct_eng = SemcacheQueryEngine(struct_raw, cache.bundle("llama-struct", "v1"))
+        before_sets = sum(1 for op, _ in recorded if op == "set")
+        out = struct_eng.query("Structured?")
+        assert str(out) == "structured:s1"
+        assert out.response == "structured:s1"
+        assert out.cached.stored is False
+        assert out.raw_response is not None
+        assert out.raw_response.response.label == "s1"
+        assert sum(1 for op, _ in recorded if op == "set") == before_sets
+
+    async with AsyncClient(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as aclient:
+        acache = aclient.cache(CACHE_ID)
+        astream_eng = AsyncSemcacheQueryEngine(
+            _StreamingEngine(), acache.bundle("allama-stream", "v1")
+        )
+        with pytest.raises(ValueError, match="streaming LlamaIndex"):
+            await astream_eng.aquery("Stream me?")
+
+        astruct_raw = _StructuredEngine()
+        astruct_eng = AsyncSemcacheQueryEngine(astruct_raw, acache.bundle("allama-struct", "v1"))
+        before_sets = sum(1 for op, _ in recorded if op == "set")
+        aout = await astruct_eng.aquery("Structured?")
+        assert str(aout) == "structured:a1"
+        assert aout.response == "structured:a1"
+        assert aout.cached.stored is False
+        assert aout.raw_response is not None
+        assert aout.raw_response.response.label == "a1"
+        assert sum(1 for op, _ in recorded if op == "set") == before_sets

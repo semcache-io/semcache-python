@@ -244,6 +244,14 @@ def bundle_version(parts: Iterable[tuple[str, bytes | str]]) -> str:
     return f"sha256:{hasher.hexdigest()}"
 
 
+_ASCII_WHITESPACE = " \t\n\r\x0b\x0c"
+
+
+def _trim_ascii_whitespace(value: str) -> str:
+    """Trim strictly ASCII whitespace so manifest hashes agree across SDKs."""
+    return value.strip(_ASCII_WHITESPACE)
+
+
 def bundle_version_from_manifest(documents: Iterable[Any]) -> str:
     """Compute a deterministic, order-independent `sha256:<64-hex>` bundle version
     from document manifest entries (`DocumentManifestEntry` or mapping dicts).
@@ -251,7 +259,7 @@ def bundle_version_from_manifest(documents: Iterable[Any]) -> str:
     Produces the exact same digest across the Python, TypeScript, Go, and Rust Semcache SDKs.
     """
     keyed: list[tuple[bytes, bytes]] = []
-    for doc in documents:
+    for idx, doc in enumerate(documents):
         if isinstance(doc, Mapping):
             doc_map = cast(Mapping[str, Any], doc)
             doc_id = doc_map.get("doc_id")
@@ -261,8 +269,14 @@ def bundle_version_from_manifest(documents: Iterable[Any]) -> str:
             doc_id = getattr(doc, "doc_id", None)
             filename = str(getattr(doc, "filename", ""))
             content_hash = str(getattr(doc, "hash", ""))
-        key_str = doc_id.strip() if isinstance(doc_id, str) and doc_id.strip() else filename.strip()
-        keyed.append((key_str.encode("utf-8"), content_hash.strip().encode("utf-8")))
+        trimmed_id = _trim_ascii_whitespace(doc_id) if isinstance(doc_id, str) else ""
+        key_str = trimmed_id if trimmed_id else _trim_ascii_whitespace(filename)
+        if not key_str:
+            raise ValueError(f"document[{idx}] must have non-empty doc_id or filename")
+        hash_str = _trim_ascii_whitespace(content_hash)
+        if not hash_str:
+            raise ValueError(f"document[{idx}].hash must not be empty")
+        keyed.append((key_str.encode("utf-8"), hash_str.encode("utf-8")))
     keyed.sort()
 
     hasher = hashlib.sha256()
