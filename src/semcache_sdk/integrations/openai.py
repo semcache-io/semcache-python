@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -162,15 +163,18 @@ def cached_openai_response(
     validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
 
+    raw_holder: list[Any] = []
+
     def _produce() -> ProducedAnswer:
         resp = openai_client.responses.create(**create_kwargs)
+        raw_holder.append(resp)
         return _extract_responses_answer(
             resp,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return cached_qa(
+    res = cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -181,6 +185,7 @@ def cached_openai_response(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res
 
 
 async def async_cached_openai_response(
@@ -201,16 +206,18 @@ async def async_cached_openai_response(
     """Async counterpart to `cached_openai_response` for `AsyncOpenAI`."""
     validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
+    raw_holder: list[Any] = []
 
     async def _produce() -> ProducedAnswer:
         resp = await openai_client.responses.create(**create_kwargs)
+        raw_holder.append(resp)
         return _extract_responses_answer(
             resp,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return await async_cached_qa(
+    res = await async_cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -221,6 +228,7 @@ async def async_cached_openai_response(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res
 
 
 def cached_openai_chat(
@@ -241,16 +249,18 @@ def cached_openai_chat(
     """Cache an OpenAI Chat Completions call (`client.chat.completions.create(...)`)."""
     validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
+    raw_holder: list[Any] = []
 
     def _produce() -> ProducedAnswer:
         resp = openai_client.chat.completions.create(**create_kwargs)
+        raw_holder.append(resp)
         return _extract_chat_answer(
             resp,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return cached_qa(
+    res = cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -261,6 +271,7 @@ def cached_openai_chat(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res
 
 
 async def async_cached_openai_chat(
@@ -281,16 +292,18 @@ async def async_cached_openai_chat(
     """Async counterpart to `cached_openai_chat` for `AsyncOpenAI`."""
     validate_expiry_options(expire_in_seconds, expire_at)
     _reject_streaming(create_kwargs)
+    raw_holder: list[Any] = []
 
     async def _produce() -> ProducedAnswer:
         resp = await openai_client.chat.completions.create(**create_kwargs)
+        raw_holder.append(resp)
         return _extract_chat_answer(
             resp,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return await async_cached_qa(
+    res = await async_cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -301,3 +314,4 @@ async def async_cached_openai_chat(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res

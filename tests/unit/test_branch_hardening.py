@@ -105,10 +105,16 @@ def test_integrations_validate_expiry_options_upfront() -> None:
             expire_in_seconds=60,
             expire_at="2099-01-01T00:00:00Z",
         )
+    def _noop_node(s: dict[str, Any]) -> dict[str, Any]:
+        return s
+
+    def _noop_tool(q: str) -> str:
+        return q
+
     with pytest.raises(ValueError):
-        semcache_node(bundle, lambda s: s, expire_in_seconds=-10)
+        semcache_node(bundle, _noop_node, expire_in_seconds=-10)
     with pytest.raises(ValueError):
-        semcache_tool(bundle, lambda q: q, expire_in_seconds=0)
+        semcache_tool(bundle, _noop_tool, expire_in_seconds=0)
     with pytest.raises(ValueError):
         SemcacheQueryEngine(DummyEngine(), bundle, expire_in_seconds=-5)
     with pytest.raises(ValueError):

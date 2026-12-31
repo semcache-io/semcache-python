@@ -157,12 +157,22 @@ async def _safe_invoke_async_observe(
         logger.warning("on_observe callback raised an exception", exc_info=True)
 
 
+def _validate_api_key(api_key: str) -> None:
+    # BB-056: reject whitespace/control/non-ASCII chars upfront without echoing the key value.
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in api_key):
+        raise ValueError(
+            "api_key must contain only visible ASCII characters without whitespace or line breaks "
+            "(hint: strip trailing newlines when reading keys from files)"
+        )
+
+
 def _default_headers(api_key: str | None) -> dict[str, str]:
     headers = {
         "accept": "application/json",
         "user-agent": _USER_AGENT,
     }
     if api_key:
+        _validate_api_key(api_key)
         headers["authorization"] = f"Bearer {api_key}"
     return headers
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -99,15 +100,18 @@ def cached_anthropic_message(
             "use non-streaming calls or bundle.get_or_set directly."
         )
 
+    raw_holder: list[Any] = []
+
     def _produce() -> ProducedAnswer:
         msg = anthropic_client.messages.create(**create_kwargs)
+        raw_holder.append(msg)
         return _extract_anthropic_answer(
             msg,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return cached_qa(
+    res = cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -118,6 +122,7 @@ def cached_anthropic_message(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res
 
 
 async def async_cached_anthropic_message(
@@ -142,16 +147,18 @@ async def async_cached_anthropic_message(
             "stream=True is not supported by async_cached_anthropic_message; "
             "use non-streaming calls or bundle.get_or_set directly."
         )
+    raw_holder: list[Any] = []
 
     async def _produce() -> ProducedAnswer:
         msg = await anthropic_client.messages.create(**create_kwargs)
+        raw_holder.append(msg)
         return _extract_anthropic_answer(
             msg,
             expire_in_seconds=expire_in_seconds,
             expire_at=expire_at,
         )
 
-    return await async_cached_qa(
+    res = await async_cached_qa(
         target,
         question=question,
         produce=_produce,
@@ -162,3 +169,4 @@ async def async_cached_anthropic_message(
         mode=mode,
         on_observe=on_observe,
     )
+    return replace(res, raw_response=raw_holder[0]) if raw_holder else res

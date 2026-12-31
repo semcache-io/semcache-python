@@ -2439,3 +2439,44 @@ async def test_should_support_guarded_delete_and_preserve_unguarded_callers() ->
         )
         assert len(captured) == 5
         assert captured[-1][0]["if_revision"] == 99
+
+
+def test_should_reject_invalid_api_key_without_echoing_secret_and_classify_local_errors() -> None:
+    from semcache_sdk._http import map_transport_error
+
+    secret = "semc_secret_value_999"
+    for bad_key in (
+        f"{secret}\n",
+        f"{secret}\r\n",
+        f"{secret} ",
+        f" {secret}",
+        f"{secret}\tfoo",
+        f"{secret}\x00",
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            Client("http://localhost:8080", bad_key)
+        assert secret not in str(exc_info.value)
+
+        with pytest.raises(ValueError) as async_exc:
+            AsyncClient("http://localhost:8080", bad_key)
+        assert secret not in str(async_exc.value)
+
+    proto_err = map_transport_error(
+        httpx2.LocalProtocolError(f"Illegal header value b'Bearer {secret}\\n'")
+    )
+    assert proto_err.kind == "invalid_input"
+    assert proto_err.status == 400
+    assert proto_err.is_degradable() is False
+    assert secret not in proto_err.detail
+
+    closed_err = map_transport_error(RuntimeError(f"Cannot send with Bearer {secret}"))
+    assert closed_err.kind == "invalid_input"
+    assert closed_err.status == 400
+    assert closed_err.is_degradable() is False
+    assert secret not in closed_err.detail
+
+    net_err = map_transport_error(httpx2.ConnectError(f"refused with {secret}"))
+    assert net_err.kind == "unavailable"
+    assert net_err.status == 503
+    assert net_err.is_degradable() is True
+    assert secret not in net_err.detail

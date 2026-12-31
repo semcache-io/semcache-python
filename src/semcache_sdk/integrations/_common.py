@@ -41,6 +41,7 @@ class CachedAnswer:
     observed: ObserveEvent | None = None
     degrade_error: SemcacheError | None = None
     store_error: SemcacheError | None = None
+    raw_response: Any = None
 
 
 def outcome_to_cached_answer(outcome: GetOrSetOutcome) -> CachedAnswer:

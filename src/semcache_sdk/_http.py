@@ -482,12 +482,35 @@ def map_transport_error(exc: Exception) -> SemcacheError:
         return SemcacheError(
             kind="deadline_exceeded",
             status=504,
-            detail=f"request timed out: {exc}",
+            detail=f"request timed out ({type(exc).__name__})",
+        )
+    # BB-056: local protocol/client mistakes (e.g. invalid header, closed client) are NOT transient
+    # server outages and must never echo raw exception text that may contain Authorization headers.
+    if isinstance(exc, (httpx2.LocalProtocolError, httpcore2.LocalProtocolError)):
+        return SemcacheError(
+            kind="invalid_input",
+            status=400,
+            detail=f"local HTTP protocol error ({type(exc).__name__})",
+        )
+    if isinstance(
+        exc,
+        (
+            httpx2.TransportError,
+            httpcore2.NetworkError,
+            httpcore2.ProtocolError,
+            httpcore2.ProxyError,
+            OSError,
+        ),
+    ):
+        return SemcacheError(
+            kind="unavailable",
+            status=503,
+            detail=f"HTTP transport error ({type(exc).__name__})",
         )
     return SemcacheError(
-        kind="unavailable",
-        status=503,
-        detail=f"HTTP transport error: {exc}",
+        kind="invalid_input",
+        status=400,
+        detail=f"local client error ({type(exc).__name__})",
     )
 
 

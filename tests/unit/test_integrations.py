@@ -764,3 +764,177 @@ async def test_should_propagate_caller_expiry_and_guard_langgraph_and_llamaindex
         )
         assert awrapped_tool.__name__ == "_async_tool"
         assert awrapped_tool.__doc__ == "Async tool doc."
+
+
+@pytest.mark.asyncio
+async def test_should_forward_arbitrary_tool_and_node_signatures_and_preserve_raw_response() -> (
+    None
+):
+    transport, recorded = _make_mock_transport()
+    fake_oai = _FakeSyncOpenAI()
+    fake_ant = _FakeSyncAnthropic()
+    fake_async_oai = _FakeAsyncOpenAI()
+    fake_async_ant = _FakeAsyncAnthropic()
+
+    with Client(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as client:
+        cache = client.cache(CACHE_ID)
+
+        # BB-057: tool with `query` parameter name invoked via keyword argument.
+        tool_calls = 0
+
+        def _search(query: str) -> str:
+            nonlocal tool_calls
+            tool_calls += 1
+            return f"found:{query}#{tool_calls}"
+
+        wrapped_search = semcache_tool(cache.bundle("kw-tool", "v1"), _search)
+        assert wrapped_search(query="Refund policy?") == "found:Refund policy?#1"
+        assert wrapped_search(query="How do refunds work?") == "found:Refund policy?#1"
+        assert tool_calls == 1
+
+        # BB-057: LangGraph node taking `(state, config)` forwarded cleanly.
+        seen_configs: list[dict[str, Any]] = []
+
+        def _config_node(state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+            seen_configs.append(config)
+            return {"answer": f"cfg:{config['thread_id']}:{state['question']}"}
+
+        wrapped_cfg_node = semcache_node(cache.bundle("cfg-node", "v1"), _config_node)
+        out1 = wrapped_cfg_node({"question": "SLA?"}, config={"thread_id": "t1"})
+        assert out1["answer"] == "cfg:t1:SLA?"
+        assert seen_configs == [{"thread_id": "t1"}]
+        out2 = wrapped_cfg_node({"question": "Uptime SLA?"}, config={"thread_id": "t2"})
+        assert out2["answer"] == "cfg:t1:SLA?"
+        assert out2["semcache"]["hit"] is True
+        assert len(seen_configs) == 1
+
+        # BB-058: LlamaIndex "Empty Response" and empty source_nodes must NOT be cached.
+        class _DynamicEngine:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def query(self, str_or_query_bundle: Any) -> Any:
+                _ = str_or_query_bundle
+                self.step += 1
+                if self.step == 1:
+                    return SimpleNamespace(response="Empty Response", source_nodes=[])
+                if self.step == 2:
+                    return SimpleNamespace(response="Guess without sources", source_nodes=[])
+                return SimpleNamespace(response="Grounded answer", source_nodes=["doc-1"])
+
+        dyn_eng = _DynamicEngine()
+        llama = SemcacheQueryEngine(dyn_eng, cache.bundle("llama-empty", "v1"))
+        r1 = llama.query("Deductible?")
+        assert r1.cached.stored is False
+        assert str(r1) == "Empty Response"
+        r2 = llama.query("Deductible?")
+        assert r2.cached.stored is False
+        assert str(r2) == "Guess without sources"
+        r3 = llama.query("Deductible?")
+        assert r3.cached.stored is True
+        assert str(r3) == "Grounded answer"
+        r4 = llama.query("Deductible?")
+        assert r4.cached.hit is True
+        assert str(r4) == "Grounded answer"
+        assert dyn_eng.step == 3
+
+        # BB-059: OpenAI/Anthropic helpers preserve `raw_response` on misses (incl. tool calls).
+        oai_tc = cached_openai_chat(
+            cache.bundle("raw-oai-chat", "v1"),
+            fake_oai,
+            question="Lookup?",
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "Lookup?"}],
+            force_tool_call=True,
+        )
+        assert oai_tc.stored is False
+        assert oai_tc.raw_response is not None
+        assert oai_tc.raw_response.choices[0].finish_reason == "tool_calls"
+
+        oai_resp = cached_openai_response(
+            cache.bundle("raw-oai-resp", "v1"),
+            fake_oai,
+            question="SLA?",
+            model="gpt-5-mini",
+            input="SLA?",
+        )
+        assert oai_resp.raw_response is not None
+        assert oai_resp.raw_response.status == "completed"
+        oai_resp_hit = cached_openai_response(
+            cache.bundle("raw-oai-resp", "v1"),
+            fake_oai,
+            question="SLA?",
+            model="gpt-5-mini",
+            input="SLA?",
+        )
+        assert oai_resp_hit.hit is True
+        assert oai_resp_hit.raw_response is None
+
+        ant_tc = cached_anthropic_message(
+            cache.bundle("raw-ant", "v1"),
+            fake_ant,
+            question="Lookup?",
+            model="claude-sonnet-4-6",
+            max_tokens=128,
+            messages=[],
+            force_tool_use=True,
+        )
+        assert ant_tc.stored is False
+        assert ant_tc.raw_response is not None
+        assert ant_tc.raw_response.stop_reason == "tool_use"
+
+    async with AsyncClient(
+        endpoint="http://localhost:8080", api_key="semc_test", transport=transport
+    ) as aclient:
+        acache = aclient.cache(CACHE_ID)
+
+        async def _asearch(query: str) -> str:
+            return f"afound:{query}"
+
+        awrapped_search = async_semcache_tool(acache.bundle("akw-tool", "v1"), _asearch)
+        assert await awrapped_search(query="Shipping?") == "afound:Shipping?"
+
+        async def _aconfig_node(state: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+            return {"answer": f"acfg:{config['thread_id']}:{state['question']}"}
+
+        awrapped_cfg = async_semcache_node(acache.bundle("acfg-node", "v1"), _aconfig_node)
+        aout = await awrapped_cfg({"question": "SLA?"}, config={"thread_id": "t9"})
+        assert aout["answer"] == "acfg:t9:SLA?"
+
+        class _AsyncEmptyEngine:
+            async def aquery(self, str_or_query_bundle: Any) -> Any:
+                _ = str_or_query_bundle
+                return SimpleNamespace(response="Empty Response", source_nodes=[])
+
+        al = AsyncSemcacheQueryEngine(_AsyncEmptyEngine(), acache.bundle("allama-empty", "v1"))
+        ar = await al.aquery("Nothing?")
+        assert ar.cached.stored is False
+
+        aoai_r = await async_cached_openai_response(
+            acache.bundle("araw-oai-resp", "v1"),
+            fake_async_oai,
+            question="Q?",
+            model="gpt-5-mini",
+            input="Q?",
+        )
+        assert aoai_r.raw_response is not None
+        aoai_c = await async_cached_openai_chat(
+            acache.bundle("araw-oai-chat", "v1"),
+            fake_async_oai,
+            question="Q?",
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "Q?"}],
+        )
+        assert aoai_c.raw_response is not None
+        aant = await async_cached_anthropic_message(
+            acache.bundle("araw-ant", "v1"),
+            fake_async_ant,
+            question="Q?",
+            model="claude-sonnet-4-6",
+            max_tokens=128,
+            messages=[],
+        )
+        assert aant.raw_response is not None
+        assert len(recorded) > 0

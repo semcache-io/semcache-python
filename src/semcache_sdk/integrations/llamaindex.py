@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sized
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -53,6 +53,15 @@ def _extract_response_text(resp: Any) -> str:
         val = getattr(resp, "response", None)
         return val if isinstance(val, str) else ""
     return ""
+
+
+def _is_cacheable_llamaindex_response(raw: Any, text: str) -> bool:
+    """Skip blank answers, LlamaIndex's 'Empty Response' placeholder, and empty retrievals."""
+    trimmed = text.strip()
+    if not trimmed or trimmed == "Empty Response":
+        return False
+    source_nodes = getattr(raw, "source_nodes", None)
+    return not (isinstance(source_nodes, Sized) and len(source_nodes) == 0)
 
 
 def _empty_nodes() -> list[Any]:
@@ -149,7 +158,7 @@ class SemcacheQueryEngine:
             text = _extract_response_text(raw)
             return ProducedAnswer(
                 answer=text,
-                cacheable=bool(text.strip()),
+                cacheable=_is_cacheable_llamaindex_response(raw, text),
                 expire_in_seconds=self._expire_in_seconds,
                 expire_at=self._expire_at,
             )
@@ -264,7 +273,7 @@ class AsyncSemcacheQueryEngine:
             text = _extract_response_text(raw)
             return ProducedAnswer(
                 answer=text,
-                cacheable=bool(text.strip()),
+                cacheable=_is_cacheable_llamaindex_response(raw, text),
                 expire_in_seconds=self._expire_in_seconds,
                 expire_at=self._expire_at,
             )
